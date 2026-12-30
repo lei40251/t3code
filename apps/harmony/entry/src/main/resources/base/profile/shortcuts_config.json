@@ -1,0 +1,37 @@
+{
+  "shortcuts": [
+    {
+      "shortcutId": "new_thread",
+      "label": "$string:shortcut_new",
+      "icon": "$media:app_icon",
+      "wants": [{
+        "bundleName": "dev.local.harmonyclient",
+        "moduleName": "entry",
+        "abilityName": "EntryAbility",
+        "parameters": { "action": "new_thread" }
+      }]
+    },
+    {
+      "shortcutId": "search",
+      "label": "$string:shortcut_search",
+      "icon": "$media:app_icon",
+      "wants": [{
+        "bundleName": "dev.local.harmonyclient",
+        "moduleName": "entry",
+        "abilityName": "EntryAbility",
+        "parameters": { "action": "search" }
+      }]
+    },
+    {
+      "shortcutId": "connect",
+      "label": "$string:shortcut_connect",
+      "icon": "$media:app_icon",
+      "wants": [{
+        "bundleName": "dev.local.harmonyclient",
+        "moduleName": "entry",
+        "abilityName": "EntryAbility",
+        "parameters": { "action": "connect" }
+      }]
+    }
+  ]
+}

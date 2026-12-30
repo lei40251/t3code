@@ -1,0 +1,11 @@
+/.idea/
+.hvigor/
+oh_modules/
+build/
+local.properties
+sign-config.json5
+*.p12
+*.p7b
+*.cer
+/.preview/
+.cxx/

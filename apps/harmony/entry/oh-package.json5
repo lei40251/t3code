@@ -1,0 +1,7 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "dependencies": {
+    "@xterm/headless": "file:../vendor/xterm-headless-6.0.0.tgz"
+  }
+}
