@@ -1,4 +1,3 @@
-import { Icon } from './Icon';
 import { common } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { applyTheme, savePreference } from '../Appearance';
@@ -33,7 +32,6 @@ export struct SettingsPanel {
   @Prop navStyle: string = 'oneui';
   @Prop listStyle: string = 'standard';
   @Prop lang: string = 'zh';
-  @Require back: () => void;
   @State private notifications: boolean = false;
 
   private tr(zh: string, en: string): string {
@@ -84,13 +82,9 @@ export struct SettingsPanel {
 
   build() {
     Column({ space: 8 }) {
-      Row() {
-        Icon({ src: $r('app.media.ui_back'), label: this.tr('返回', 'Back'), tap: () => this.back() })
-        Text(this.tr('设置', 'Settings')).fontSize(23).fontWeight(FontWeight.Bold).fontColor(ink).layoutWeight(1)
-      }.width('100%').padding({ left: 8, right: 16, top: 14 })
       Scroll() {
         Column({ space: 8 }) {
-        Text(this.tr('外观', 'Appearance')).fontSize(14).fontWeight(FontWeight.Bold).fontColor(muted).padding({ top: 6 })
+        Text(this.tr('外观', 'Appearance')).fontSize(14).fontWeight(FontWeight.Bold).fontColor(muted)
         ChoiceRow({ label: this.tr('跟随系统', 'System'), desc: this.tr('随系统自动切换深色模式', 'Follow the system color mode'),
           selected: this.theme === 'system', choose: () => this.setTheme('system') })
         ChoiceRow({ label: this.tr('浅色', 'Light'), desc: '', selected: this.theme === 'light',
@@ -143,8 +137,8 @@ export struct SettingsPanel {
         Text(this.tr('外接键盘：Ctrl+N 新建会话 · Ctrl+F 搜索 · Ctrl+1/2/3 切换项目/会话/归档 · Ctrl+, 设置 · Esc 返回',
           'External keyboard: Ctrl+N new thread · Ctrl+F search · Ctrl+1/2/3 switch tabs · Ctrl+, settings · Esc back'))
           .fontSize(12).fontColor(muted).lineHeight(18)
-        }.width('100%').padding({ left: 16, right: 16, top: 6, bottom: 28 }).alignItems(HorizontalAlign.Start)
+        }.width('100%').padding({ bottom: 28 }).alignItems(HorizontalAlign.Start)
       }.width('100%').layoutWeight(1).scrollBar(BarState.Off)
-    }.width('100%').height('100%').backgroundColor(bg)
+    }.width('100%').layoutWeight(1).backgroundColor(bg)
   }
 }

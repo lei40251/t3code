@@ -1,7 +1,6 @@
 import { Welcome } from './Welcome';
 import { Icon } from './Icon';
 import { EmptyState, Notice } from '../Notice';
-import { Feed } from './Feed';
 import { Usage } from './Usage';
 import { Admin } from './Admin';
 import { Automation } from './Automation';
@@ -24,8 +23,7 @@ import { Pairing, parsePairing, Project, Shell, T3Client, Thread } from '../T3Cl
 import { SettingsPanel } from './Settings';
 import { t } from '../Appearance';
 import { ConfigSnapshot, usableProviders } from '../ChatOptions';
-import { workspaceFeed } from '../Tools';
-import { accent, accentSoft, bg, danger, dangerSoft, muted, selected, surface, surfaceAlt, track, text as ink } from '../Theme';
+import { accent, accentSoft, bg, danger, dangerSoft, muted, selected, success, surface, surfaceAlt, track, text as ink } from '../Theme';
 
 function statusText(status: string): string {
   const labels: Record<string, string> = {
@@ -68,8 +66,6 @@ struct Index {
   @State settings: boolean = false;
   @State direct: boolean = false;
   @State page: string = 'threads';
-  @State tracker: string = 'pull';
-  @State settingsOpen: boolean = false;
   @State drawerOpen: boolean = false;
   @StorageProp('theme') theme: string = 'system';
   @StorageProp('navStyle') navStyle: string = 'oneui';
@@ -512,8 +508,6 @@ struct Index {
           }
         }).catch(() => {});
       }
-      workspaceFeed(sync, 'pull', 'open', false).catch(() => {});
-      workspaceFeed(sync, 'issues', 'open', false).catch(() => {});
     }).catch(() => {});
   }
 
@@ -565,10 +559,6 @@ struct Index {
     }
     if (this.loginOpen) {
       this.loginOpen = false;
-      return true;
-    }
-    if (this.settingsOpen) {
-      this.settingsOpen = false;
       return true;
     }
     if (this.direct && !this.target && !this.connected) {
@@ -817,7 +807,7 @@ struct Index {
           Icon({ src: $r('app.media.ui_back'), label: t('返回', 'Back'), tap: () => { this.onBackPress(); } })
           Text(t('添加环境', 'Add environment')).fontSize(22).fontWeight(FontWeight.Bold).fontColor(ink).layoutWeight(1)
           Button(t('设置', 'Settings')).fontSize(14).fontColor(accent).backgroundColor(surfaceAlt).height(34)
-            .onClick(() => { this.settingsOpen = true; })
+            .onClick(() => { this.page = 'settings'; })
         }.width('100%')
         if (this.target) {
           Text(t('确认连接这台电脑', 'Confirm this computer')).fontSize(20).fontColor(ink)
@@ -978,10 +968,18 @@ struct Index {
     }
   }
 
+  private sidebarTitle(): string {
+    if (this.page === 'settings') return t('设置', 'Settings');
+    if (this.page === 'usage') return t('用量', 'Usage');
+    return this.allProjects ? (this.archived ? t('已归档', 'Archived') : this.filter !== '全部' ?
+      t(this.filter, this.filter === '未读' ? 'Unread' : 'Later') : t('会话', 'Threads')) :
+      this.shell.projects.find((p: Project) => p.id === this.selected)?.title ?? '';
+  }
+
   @Builder
-  sessions() {
+  sidebarHeader() {
     Row({ space: 4 }) {
-      if (this.searching && !this.selecting) {
+      if (this.page === 'threads' && this.searching && !this.selecting) {
         Icon({ src: $r('app.media.ui_back'), label: t('关闭搜索', 'Close search'), tap: () => {
           this.searching = false;
           this.search('');
@@ -991,28 +989,30 @@ struct Index {
           .onChange((value: string) => this.search(value))
       } else {
         this.menuButton()
-        Text(this.allProjects ? (this.archived ? t('已归档', 'Archived') : this.filter !== '全部' ?
-          t(this.filter, this.filter === '未读' ? 'Unread' : 'Later') : t('会话', 'Threads')) :
-          this.shell.projects.find((p: Project) => p.id === this.selected)?.title ?? '')
+        Text(this.sidebarTitle())
           .fontSize(22).fontWeight(FontWeight.Bold).fontColor(ink).maxLines(1).layoutWeight(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (!this.selecting) {
+        if (this.page === 'threads' && !this.selecting) {
           Icon({ src: $r('app.media.ui_search'), label: t('搜索', 'Search'), tap: () => { this.searching = true; } })
         }
       }
-      if (this.selecting) {
+      if (this.page === 'threads' && this.selecting) {
         Button(t('管理 ', 'Manage ') + this.checked.length).height(34).fontSize(14).enabled(!!this.checked.length)
           .onClick(() => this.manageItems((this.archived ? this.archive : this.shell.threads)
             .filter((v: Thread) => this.checked.includes(v.id))))
         Button(t('取消', 'Cancel')).height(34).fontSize(14).fontColor(accent).backgroundColor(surfaceAlt)
           .onClick(() => { this.selecting = false; this.checked = []; })
-      } else {
+      } else if (this.page === 'threads') {
         Button({ type: ButtonType.Circle }) {
           Image($r('app.media.ui_filter')).width(24).height(24)
         }.width(42).height(42).padding(0).backgroundColor(this.filter === '全部' ? Color.Transparent : accentSoft)
           .accessibilityText(t('筛选', 'Filter')).bindMenu(this.filterMenu())
       }
-    }.width('100%')
+    }.width('100%').height(42)
+  }
+
+  @Builder
+  sessions() {
     if (this.loadingArchive && this.archived) {
       LoadingProgress().width(22).height(22)
     } else if (!this.threads().length) {
@@ -1123,9 +1123,8 @@ struct Index {
     Row({ space: 12 }) {
       Row() {
         this.navIcon('threads', $r('app.media.ui_threads'), t('会话', 'Threads'))
-        this.navIcon(this.tracker, this.tracker === 'pull' ? $r('app.media.ui_pull') : $r('app.media.ui_issues'),
-          this.tracker === 'pull' ? t('拉取请求', 'Pull requests') : t('议题', 'Issues'))
         this.navIcon('usage', $r('app.media.ui_usage'), t('用量', 'Usage'))
+        this.navIcon('settings', $r('app.media.ui_gear'), t('设置', 'Settings'))
       }.layoutWeight(1).height(56).padding(4).borderRadius(this.navStyle === 'oneui' ? 30 : 12)
       .backgroundColor(surface).shadow({ radius: 10, color: '#20000000', offsetY: 2 })
       if (this.client?.canOperate) {
@@ -1136,7 +1135,7 @@ struct Index {
           .shadow({ radius: 8, color: '#23000000', offsetY: 2 }).onClick(() => this.createChat())
           .bindSheet($$this.choosingProject, this.projectSheet(), { height: SheetSize.MEDIUM, showClose: true })
       }
-    }.width('100%').margin({ bottom: 6 })
+    }.width('100%')
   }
 
   @Builder
@@ -1162,58 +1161,71 @@ struct Index {
 
   @Builder
   drawerRow(label: string, icon: Resource, active: boolean, destructive: boolean, action: () => void) {
-    Row({ space: 12 }) {
+    Row({ space: 14 }) {
       Image(icon).width(21).height(21).opacity(active ? 1 : 0.78)
       Text(label).fontSize(16).fontWeight(active ? FontWeight.Bold : FontWeight.Medium)
         .fontColor(destructive ? danger : active ? accent : ink).layoutWeight(1)
-      if (active) {
-        Column().width(7).height(7).borderRadius(4).backgroundColor(accent)
-      }
-    }.width('100%').height(46).padding({ left: 12, right: 12 }).borderRadius(14)
+    }.width('100%').height(48).padding({ left: 16, right: 12 }).borderRadius(16)
     .backgroundColor(active ? accentSoft : Color.Transparent)
     .onClick(action)
   }
 
   @Builder
+  drawerSection(label: string) {
+    Text(label).fontSize(13).fontWeight(FontWeight.Medium).fontColor(muted)
+      .width('100%').padding({ left: 16, top: 20, bottom: 6 })
+  }
+
+  @Builder
   drawer() {
     Column() {
-      Row({ space: 10 }) {
-        Image($r('app.media.ui_computer')).width(20).height(20)
-        Column({ space: 2 }) {
-          Text(this.current?.name || this.target || t('服务器', 'Server')).fontSize(16)
-            .fontWeight(FontWeight.Bold).fontColor(ink).maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(t('服务器', 'Server') + (this.offline ? t(' · 重连中', ' · reconnecting') : ''))
-            .fontSize(12).fontColor(muted)
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        Text('›').fontSize(22).fontColor(muted)
-      }.width('100%').padding(12).borderRadius(16).backgroundColor(surfaceAlt)
-      .onClick(() => { this.drawerOpen = false; this.settings = true; })
-      Text(t('会话', 'Threads')).fontSize(12).fontWeight(FontWeight.Medium).fontColor(muted)
-        .width('100%').padding({ left: 12, top: 14, bottom: 4 })
-      this.drawerRow(t('全部会话', 'All threads'), $r('app.media.ui_threads'),
-        this.page === 'threads' && this.allProjects && !this.archived, false, () => { this.drawerOpen = false; this.showList('threads'); })
-      this.drawerRow(t('项目', 'Projects'), $r('app.media.ui_folder'),
-        this.page === 'threads' && !this.allProjects, false, () => { this.drawerOpen = false; this.showList('projects'); })
-      this.drawerRow(t('已归档', 'Archived'), $r('app.media.ui_archive'),
-        this.page === 'threads' && this.archived, false, () => { this.drawerOpen = false; this.showList('archive'); })
-      Divider().color(track).margin({ top: 8, bottom: 8 })
-      this.drawerRow(t('工具', 'Tools'), $r('app.media.ui_tool'), false, false, () => { this.drawerOpen = false; this.toolsOpen = true; })
-      this.drawerRow(t('自动化', 'Automation'), $r('app.media.ui_clock'), false, false, () => { this.drawerOpen = false; this.automationOpen = true; })
-      this.drawerRow(t('设置', 'Settings'), $r('app.media.ui_gear'), false, false, () => { this.drawerOpen = false; this.settingsOpen = true; })
-      Divider().color(track).margin({ top: 8, bottom: 8 })
-      this.drawerRow(this.alerts ? t('关闭通知', 'Disable notifications') : t('开启通知', 'Enable notifications'),
-        $r('app.media.ui_bell'), false, false, () => { this.drawerOpen = false; this.toggleAlerts(); })
-      this.drawerRow(t('刷新', 'Refresh'), $r('app.media.ui_refresh'), false, false, () => { this.drawerOpen = false; this.load(); })
-      this.drawerRow(t('断开', 'Disconnect'), $r('app.media.ui_power'), false, true, () => {
+      Row({ space: 6 }) {
+        Row({ space: 12 }) {
+          Row() {
+            Image($r('app.media.ui_computer')).width(23).height(23)
+          }.width(44).height(44).borderRadius(15).backgroundColor(accentSoft).justifyContent(FlexAlign.Center)
+          Column({ space: 4 }) {
+            Text(this.current?.name || this.target || t('服务器', 'Server')).fontSize(16)
+              .fontWeight(FontWeight.Bold).fontColor(ink).maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Row({ space: 6 }) {
+              Column().width(7).height(7).borderRadius(4).backgroundColor(this.offline ? muted : success)
+              Text(this.offline ? t('重连中', 'Reconnecting') : t('已连接', 'Connected')).fontSize(12).fontColor(muted)
+            }
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Text('›').fontSize(21).fontColor(muted)
+        }.layoutWeight(1).onClick(() => { this.drawerOpen = false; this.settings = true; })
+        Icon({ src: $r('app.media.ui_refresh'), label: t('刷新', 'Refresh'), glyphSize: 19,
+          tap: () => { this.drawerOpen = false; this.load(); } })
+      }.width('100%').padding({ left: 8, top: 10, bottom: 18 })
+      Divider().color(track)
+      Scroll() {
+        Column({ space: 3 }) {
+          this.drawerSection(t('工作区', 'Workspace'))
+          this.drawerRow(t('全部会话', 'All threads'), $r('app.media.ui_threads'),
+            this.page === 'threads' && this.allProjects && !this.archived, false, () => { this.drawerOpen = false; this.showList('threads'); })
+          this.drawerRow(t('项目', 'Projects'), $r('app.media.ui_folder'),
+            this.page === 'threads' && !this.allProjects && !this.archived, false, () => { this.drawerOpen = false; this.showList('projects'); })
+          this.drawerRow(t('已归档', 'Archived'), $r('app.media.ui_archive'),
+            this.page === 'threads' && this.archived, false, () => { this.drawerOpen = false; this.showList('archive'); })
+          this.drawerSection(t('工具与偏好', 'Tools & preferences'))
+          this.drawerRow(t('工具', 'Tools'), $r('app.media.ui_tool'), false, false, () => { this.drawerOpen = false; this.toolsOpen = true; })
+          this.drawerRow(t('自动化', 'Automation'), $r('app.media.ui_clock'), false, false, () => { this.drawerOpen = false; this.automationOpen = true; })
+          this.drawerRow(t('设置', 'Settings'), $r('app.media.ui_gear'), this.page === 'settings', false, () => { this.drawerOpen = false; this.page = 'settings'; })
+          this.drawerRow(this.alerts ? t('关闭通知', 'Disable notifications') : t('开启通知', 'Enable notifications'),
+            $r('app.media.ui_bell'), false, false, () => { this.drawerOpen = false; this.toggleAlerts(); })
+        }.width('100%').padding({ bottom: 12 })
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+      Divider().color(track).margin({ bottom: 8 })
+      this.drawerRow(t('断开连接', 'Disconnect'), $r('app.media.ui_power'), false, true, () => {
         this.drawerOpen = false;
         this.signOut();
       })
-      Blank()
-    }.width('82%').constraintSize({ maxWidth: 340 }).height('100%')
-    .padding({ left: 12, right: 12, top: 16, bottom: 20 })
+    }.width('84%').constraintSize({ maxWidth: 344 }).height('100%')
+    .padding({ left: 14, right: 14, top: 14, bottom: 10 })
     .backgroundColor(surface).borderRadius({ topRight: 26, bottomRight: 26 })
-    .shadow({ radius: 24, color: '#33000000', offsetX: 4 })
+    .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    .shadow({ radius: 18, color: '#20000000', offsetX: 3 })
   }
 
   @Builder
@@ -1233,8 +1245,6 @@ struct Index {
         this.drawerOpen = false;
       } else if (this.chat) {
         this.leaveChat();
-      } else if (this.settingsOpen) {
-        this.settingsOpen = false;
       } else if (this.automationOpen) {
         this.automationOpen = false;
       }
@@ -1260,7 +1270,7 @@ struct Index {
         }
       }
     } else if (event.keyCode === 2043) {
-      this.settingsOpen = true;
+      this.page = 'settings';
     } else if (event.keyCode === 2001 && this.connected) {
       this.resetList();
       this.page = 'threads';
@@ -1300,35 +1310,34 @@ struct Index {
         if (this.offline) {
           Notice({ message: t('列表同步中断，正在重连…', 'Sync interrupted, reconnecting…'), tone: 'muted' })
         }
-        if (this.page !== 'threads') {
-          Row({ space: 8 }) {
-            this.menuButton()
-            Text(this.page === 'usage' ? t('用量', 'Usage') : this.page === 'pull' ?
-              t('拉取请求', 'Pull requests') : t('议题', 'Issues')).fontSize(23).fontWeight(FontWeight.Bold)
-              .fontColor(ink).layoutWeight(1)
-            if (this.page !== 'usage') {
-              Button(this.page === 'pull' ? t('议题', 'Issues') : 'PR').fontSize(14).fontColor(ink).backgroundColor(surfaceAlt)
-                .onClick(() => { this.tracker = this.page === 'pull' ? 'issues' : 'pull'; this.page = this.tracker; })
+        if (this.page !== 'threads' || this.selected || this.allProjects) {
+          this.sidebarHeader()
+          Column({ space: 10 }) {
+            if (this.page === 'settings') {
+              SettingsPanel({ theme: this.theme, navStyle: this.navStyle, listStyle: this.listStyle, lang: this.lang })
+                .width('100%').layoutWeight(1)
+            } else if (this.page === 'usage') {
+              if (this.sync && this.client) {
+                Usage({ stream: this.sync, client: this.client!, reauth: () => {
+                  this.loginOpen = true;
+                  this.error = '';
+                } })
+              } else {
+                Blank()
+              }
+            } else {
+              this.sessions()
             }
-          }.width('100%')
-          if (this.sync && this.page === 'usage' && this.client) {
-            Usage({ stream: this.sync, client: this.client!, reauth: () => {
-              this.loginOpen = true;
-              this.error = '';
-            } })
-          } else if (this.sync) {
-            Feed({ stream: this.sync, tab: this.page })
-          } else {
-            Blank()
-          }
-        } else if (this.selected || this.allProjects) {
-          this.sessions()
+          }.width('100%').layoutWeight(1).padding({ left: 4, right: 4 }).alignItems(HorizontalAlign.Start)
         } else {
           this.projects()
         }
         Row() {
           this.navigation()
         }.width('100%').bindSheet($$this.toolsOpen, this.toolsPanel(), { height: '94%', showClose: true })
+      } else if (this.page === 'settings') {
+        SettingsPanel({ theme: this.theme, navStyle: this.navStyle, listStyle: this.listStyle, lang: this.lang })
+          .width('100%').layoutWeight(1)
       } else {
         if (this.busy) {
           LoadingProgress().color(accent).width(24).height(24)
@@ -1340,18 +1349,12 @@ struct Index {
   }
 
   build() {
-    if (this.settingsOpen) {
-      Column() {
-        SettingsPanel({ theme: this.theme, navStyle: this.navStyle, listStyle: this.listStyle, lang: this.lang,
-          back: () => { this.settingsOpen = false; } })
-      }.width('100%').height('100%').padding({ top: 14 }).backgroundColor(bg)
-      .focusable(true).defaultFocus(true)
-      .onKeyEvent((event: KeyEvent) => { this.handleKey(event); })
-    } else if (this.automationOpen && this.sync) {
+    if (this.automationOpen && this.sync) {
       Column() {
         Automation({ stream: this.sync!, projects: this.shell.projects, threads: this.shell.threads,
           close: () => { this.automationOpen = false; } })
       }.width('100%').height('100%').padding({ top: 14 }).backgroundColor(bg)
+      .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       .focusable(true).defaultFocus(true)
       .onKeyEvent((event: KeyEvent) => { this.handleKey(event); })
     } else if (this.loginOpen) {
@@ -1378,7 +1381,7 @@ struct Index {
                   back: () => this.leaveChat(),
                   openChild: (id: string, title: string) => this.openChild(id, title) })
               }, (conversation: Conversation) => conversation.id)
-            }.layoutWeight(1).height('100%')
+            }.layoutWeight(1).height('100%').padding({ bottom: 8 })
           } else if (this.wide && this.connected) {
             Column({ space: 12 }) {
               Text(t('选择会话', 'Select a thread')).fontSize(24).fontWeight(FontWeight.Bold).fontColor(ink)
@@ -1386,8 +1389,9 @@ struct Index {
             }.layoutWeight(1).height('100%').justifyContent(FlexAlign.Center).backgroundColor(surface).borderRadius(22)
           }
         }.bindSheet($$this.managing, this.management(), { height: SheetSize.LARGE, showClose: true })
-        .padding({ left: 16, right: 16, top: 14, bottom: 8 })
+        .padding({ left: 16, right: 16, top: 14, bottom: this.connected ? 0 : 8 })
         .height('100%').width('100%').backgroundColor(bg)
+        .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .focusable(true).defaultFocus(true)
         .onKeyEvent((event: KeyEvent) => { this.handleKey(event); })
         .onAreaChange((oldArea: Area, area: Area) => {
@@ -1395,6 +1399,7 @@ struct Index {
         })
         if (this.drawerOpen) {
           Column().width('100%').height('100%').backgroundColor('#66000000')
+            .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
             .onClick(() => { this.drawerOpen = false; })
           this.drawer()
         }

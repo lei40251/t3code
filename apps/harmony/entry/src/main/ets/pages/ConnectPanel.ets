@@ -256,5 +256,6 @@ export struct ConnectPanel {
         this.devices()
       }
     }.width('100%').height('100%').backgroundColor(bg)
+    .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 }

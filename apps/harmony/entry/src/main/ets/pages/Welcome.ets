@@ -71,6 +71,7 @@ export struct Welcome {
         .opacity(contentOpacity(this.ms))
       }.width('100%').padding({ bottom: 44 })
     }.width('100%').height('100%').scrollBar(BarState.Off).backgroundColor($r('app.color.welcome'))
+    .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .onAreaChange((_, area: Area) => {
       this.widthVp = Math.min(Number(area.width), 600, Math.max(140, Number(area.height) - 322) * 640 / 380);
     })
