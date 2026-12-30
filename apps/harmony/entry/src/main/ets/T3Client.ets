@@ -340,8 +340,7 @@ export class T3Client {
     }
   }
 
-  async socketUrl(): Promise<string> {
-    const origin = this.origin;
+  async socketUrl(origin: string = this.origin): Promise<string> {
     const result = await request(origin + '/api/auth/websocket-ticket/rpc', {
       method: http.RequestMethod.POST,
       header: await this.headers('POST', origin + '/api/auth/websocket-ticket/rpc')
@@ -354,22 +353,23 @@ export class T3Client {
     return this.signed ? socket + '&dpop=' + encodeURIComponent(await proof('GET', origin + '/ws', ticket)) : socket;
   }
 
-  async snapshot(): Promise<Shell> {
+  async snapshot(verified?: (origin: string) => void): Promise<Shell> {
     try {
-      return await this.readShell(this.primary);
+      return await this.readShell(this.primary, verified);
     } catch (e) {
       const message = (e as Error).message;
       if (!this.tunnel || (message !== '网络请求失败' && !message.startsWith('服务器返回 HTTP 5'))) {
         throw new Error(message);
       }
-      return this.readShell(this.tunnel);
+      return this.readShell(this.tunnel, verified);
     }
   }
 
-  private async readShell(origin: string): Promise<Shell> {
+  private async readShell(origin: string, verified?: (origin: string) => void): Promise<Shell> {
     if (this.environmentId) {
       await this.describe(origin);
     }
+    verified?.(origin);
     const endpoint = origin + '/api/orchestration/shell';
     const headers = await this.headers('GET', endpoint);
     headers['x-t3-orchestration-protocol'] = '2';

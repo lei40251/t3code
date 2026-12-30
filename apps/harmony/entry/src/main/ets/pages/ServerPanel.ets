@@ -1,3 +1,4 @@
+import { RefreshButton } from './Loading';
 import { webSocket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { Host } from '../Connections';
@@ -99,6 +100,7 @@ export struct ServerPanel {
   @State enabledRoute: string = '';
   @State access?: Access = undefined;
   @State error: string = '';
+  @State refreshing: boolean = false;
   @State busy: boolean = false;
 
   aboutToAppear(): void {
@@ -106,11 +108,11 @@ export struct ServerPanel {
     this.refresh();
   }
 
-  private async refresh(): Promise<void> {
+  private async refresh(manual: boolean = false): Promise<void> {
+    this.refreshing = manual;
     this.busy = true;
     this.error = '';
-    this.tunnel = '';
-    this.access = undefined;
+    if (!manual) this.access = undefined;
     const start = Date.now();
     try {
       const server = await this.client.describe(this.client.origin);
@@ -122,12 +124,14 @@ export struct ServerPanel {
       try {
         const state = await this.client.linkState();
         this.link = state.linked && !state.linkRevoked ? '已关联账号' : '请先在电脑端关联 T3 Connect';
+        this.tunnel = '';
         if (state.linked && !state.linkRevoked && state.tunnelHostname &&
           /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(state.tunnelHostname)) {
           this.tunnel = 'https://' + state.tunnelHostname;
           this.link += state.managedTunnelActive ? ' · 隧道已启动' : ' · 隧道未启动';
         }
       } catch {
+        this.tunnel = '';
         this.link = '无法读取 T3 Connect 状态';
       }
     }
@@ -135,9 +139,11 @@ export struct ServerPanel {
       try {
         this.access = await devices(this.client);
       } catch {
+        this.access = undefined;
         this.error = '无法读取设备列表，请检查权限或刷新。';
       }
     }
+    this.refreshing = false;
     this.busy = false;
   }
 
@@ -172,7 +178,7 @@ export struct ServerPanel {
   @Builder
   deviceList() {
     Text('设备与访问权限').fontSize(14).fontWeight(FontWeight.Medium).fontColor(muted).width('100%')
-    if (this.busy && !this.access) {
+    if (this.busy && !this.refreshing && !this.access) {
       Column() {
         LoadingProgress().width(24).height(24)
       }.width('100%').padding(18).borderRadius(22).backgroundColor(surfaceAlt)
@@ -244,8 +250,7 @@ export struct ServerPanel {
         Row({ space: 10 }) {
           Button('切换或添加服务器').height(38).fontSize(14).backgroundColor(accent).fontColor(Color.White)
             .onClick(() => this.switchHost())
-          Button('刷新').height(38).fontSize(14).fontColor(ink).backgroundColor(surfaceAlt)
-            .enabled(!this.busy).onClick(() => this.refresh())
+          RefreshButton({ loading: this.refreshing, disabled: this.busy, tap: () => { this.refresh(true); } })
         }.width('100%')
         Column({ space: 8 }) {
           Text('T3 Connect').fontSize(15).fontWeight(FontWeight.Medium).fontColor(ink)

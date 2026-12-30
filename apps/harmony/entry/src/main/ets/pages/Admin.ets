@@ -1,3 +1,4 @@
+import { RefreshButton, CenteredLoading } from './Loading';
 import { ShellStream } from '../ShellStream';
 import { Project, T3Client, Thread } from '../T3Client';
 import { ToolAction, ToolRow, loadTools } from '../Tools';
@@ -20,6 +21,7 @@ export struct Admin {
   @State private target: string = '';
   @State private first: string = '';
   @State private second: string = '';
+  @State private refreshing: boolean = false;
   @State private busy: boolean = false;
   @State private error: string = '';
   @State private notice: string = '';
@@ -37,11 +39,12 @@ export struct Admin {
     this.alive = false;
   }
 
-  private async reload(message: string = ''): Promise<void> {
+  private async reload(message: string = '', refresh: boolean = false): Promise<void> {
     this.busy = true;
     this.error = '';
     this.notice = message;
-    this.rows = [];
+    this.refreshing = refresh;
+    if (!refresh) this.rows = [];
     this.form = undefined;
     try {
       const rows = await loadTools(this.stream, this.client, this.tab, this.cwd, this.root, t('zh', 'en') === 'en');
@@ -49,6 +52,7 @@ export struct Admin {
     } catch (err) {
       this.error = (err as Error).message;
     } finally {
+      this.refreshing = false;
       this.busy = false;
     }
   }
@@ -109,10 +113,7 @@ export struct Admin {
     Column({ space: 12 }) {
       Row() {
         Text(t('工具', 'Tools')).fontColor(ink).fontSize(24).fontWeight(FontWeight.Bold).layoutWeight(1)
-        Button({ type: ButtonType.Circle }) {
-          Image($r('app.media.ui_refresh')).width(18).height(18)
-        }.width(36).height(36).padding(0).backgroundColor(surfaceAlt)
-          .accessibilityText(t('刷新', 'Refresh')).enabled(!this.busy && !this.form).onClick(() => this.reload())
+        RefreshButton({ loading: this.refreshing, disabled: this.busy || !!this.form, tap: () => { this.reload('', true); } })
       }.width('100%').padding({ right: 56 })
       Flex({ wrap: FlexWrap.Wrap }) {
         ForEach(['Git', t('Git 账号', 'Git accounts'), t('模型与账号', 'Providers'), 'MCP',
@@ -127,8 +128,8 @@ export struct Admin {
       } else if (this.notice) {
         Notice({ message: this.notice, tone: 'info' })
       }
-      if (this.busy) {
-        LoadingProgress().width(36).height(36)
+      if (this.busy && !this.refreshing) {
+        CenteredLoading()
       } else if (this.form) {
         Scroll() {
           Column({ space: 14 }) {
@@ -155,16 +156,16 @@ export struct Admin {
         }.layoutWeight(1).scrollBar(BarState.Off)
       } else {
         if (this.tab === 0 && this.projects.length) {
-          Select(this.projects.map((p: Project): SelectOption => ({ value: p.title })))
+          Select(this.projects.map((p: Project): SelectOption => ({ value: p.title }))).enabled(!this.busy)
             .value(this.projects.find((p: Project) => p.workspaceRoot === this.root)?.title || this.cwd)
             .onSelect((i: number) => { this.root = this.projects[i].workspaceRoot; this.cwd = this.root; this.reload(); })
         }
         List({ space: 10 }) {
           ForEach(this.rows, (item: ToolRow) => {
-            ListItem() { this.card(item) }
+            ListItem() { this.card(item) }.enabled(!this.busy)
           }, (item: ToolRow, index: number) => String(index) + item.title + item.detail)
         }.width('100%').layoutWeight(1).scrollBar(BarState.Off)
       }
-    }.width('100%').height('100%').backgroundColor(bg).padding(16)
+    }.width('100%').height('100%').backgroundColor(bg).padding({ left: 20, right: 20, top: 16, bottom: 16 })
   }
 }

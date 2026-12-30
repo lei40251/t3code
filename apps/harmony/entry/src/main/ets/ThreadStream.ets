@@ -264,7 +264,7 @@ export class ThreadStream {
       });
       this.socket.on('error', () => this.fail('连接失败，请检查网络或重新配对。'));
       this.socket.on('close', () => this.fail('连接已断开，请重连以同步消息。'));
-      await this.socket.connect(address);
+      await this.socket.connect(address, { pingInterval: 20, pongTimeout: 10 });
     } catch {
       this.fail('无法连接会话，请检查网络和配对权限。');
     }
@@ -289,7 +289,8 @@ export class ThreadStream {
           (ok: boolean) => {
             this.sharedSub = '';
             if (!this.closed) {
-              this.fail(ok ? '会话订阅已结束，请重试连接。' : '无法继续订阅，请确认会话仍存在且有读取权限。');
+              this.fail(!this.shared?.isReady() ? '连接已断开，请重连以同步消息。' :
+                ok ? '会话订阅已结束，请重试连接。' : '无法继续订阅，请确认会话仍存在且有读取权限。');
             }
           });
       } catch {

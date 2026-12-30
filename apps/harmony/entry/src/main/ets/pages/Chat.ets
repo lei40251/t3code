@@ -1,3 +1,4 @@
+import { CenteredLoading } from './Loading';
 import { activityTitle, Item, Prompt, QueueEntry, Work } from '../Activity';
 import { Action } from '../ThreadStream';
 import { SlashCommand } from '../ChatOptions';
@@ -23,6 +24,13 @@ import { VoiceInput } from '../VoiceInput';
 import { promptAction } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
+
+interface RecentMessages {
+  id: string;
+  messages: Message[];
+}
+
+const recent = new WeakMap<ShellStream, RecentMessages>();
 
 class MessageSource implements IDataSource {
   private items: Message[] = [];
@@ -57,8 +65,8 @@ class MessageSource implements IDataSource {
 
 @Component
 export struct Chat {
-  @Prop @Watch('routeChanged') route: string;
-  private connection?: () => ShellStream | undefined = undefined;
+  @Prop @Watch('streamChanged') streamGeneration: number;
+  @Require connection: () => ShellStream | undefined;
   @Require client: T3Client;
   @Require chat: Conversation;
   @StorageProp('lang') lang: string = 'zh';
@@ -70,7 +78,7 @@ export struct Chat {
   @State private planId: string = '';
   @State private fresh: boolean = false;
   @Require back: () => void;
-  @State private messages: Message[] = [];
+  @State private messageCount: number = 0;
   @State private draft: string = '';
   @State private activeRun: string = '';
   @State private status: string = '';
@@ -102,6 +110,7 @@ export struct Chat {
   private scrollTimer: number = -1;
   private updateTimer: number = -1;
   private latest?: ChatState;
+  private shared?: ShellStream;
   private source: MessageSource = new MessageSource();
 
   private voice?: VoiceInput;
@@ -130,6 +139,13 @@ export struct Chat {
   aboutToAppear(): void {
     if (this.client.catalogCache.length) {
       this.providers = this.client.catalogCache;
+    }
+    const shared = this.connection();
+    const preview = shared?.isReady() ? recent.get(shared) : undefined;
+    if (preview && preview.id === this.chat.id && !this.chat.projectId) {
+      this.source.set(preview.messages);
+      this.messageCount = preview.messages.length;
+      this.scrollDown();
     }
     this.connect();
     this.reader.onEnd = () => {
@@ -259,14 +275,24 @@ export struct Chat {
     this.htmlOpen = true;
   }
 
-  private routeChanged(): void {
-    if (!this.pending && !this.chat.projectId && this.stream) {
+  private streamChanged(): void {
+    if (!this.chat.projectId && this.stream && this.connection() !== this.shared) {
+      this.gitOpen = false;
       this.workspaceOpen = false;
       this.connect();
     }
   }
 
   aboutToDisappear(): void {
+    const shared = this.shared;
+    if (shared?.isReady() && this.connected && this.latest) {
+      const messages = this.latest.messages.slice(-20);
+      if (messages.reduce((size: number, m: Message) => size + m.text.length, 0) <= 100000) {
+        recent.set(shared, { id: this.chat.id, messages });
+      } else {
+        recent.delete(shared);
+      }
+    }
     this.saveDraft();
     this.voice?.stop().catch(() => {});
     this.reader.dispose();
@@ -288,29 +314,33 @@ export struct Chat {
     if (this.updateTimer !== -1) {
       return;
     }
+    if (!this.connected) {
+      this.renderState(state);
+      return;
+    }
     this.updateTimer = setTimeout(() => {
       this.updateTimer = -1;
-      const next = this.latest;
-      if (!next) {
-        return;
-      }
-      this.messages = next.messages;
-      this.source.set(next.messages);
-      this.activeRun = next.activeRun;
-      this.status = next.status;
-      this.model = next.model;
-      this.work = next.work;
-      this.queue = next.queue;
-      this.plan = next.plan;
-      this.approvals = next.work.approvals;
-      if (!this.connected && !this.chat.readOnly) {
-        this.loadModels();
-      }
-      this.connected = true;
-      if (this.follow) {
-        this.scrollDown();
-      }
+      if (this.latest) this.renderState(this.latest);
     }, 60);
+  }
+
+  private renderState(next: ChatState): void {
+    this.messageCount = next.messages.length;
+    this.source.set(next.messages);
+    this.activeRun = next.activeRun;
+    this.status = next.status;
+    this.model = next.model;
+    this.work = next.work;
+    this.queue = next.queue;
+    this.plan = next.plan;
+    this.approvals = next.work.approvals;
+    if (!this.connected && !this.chat.readOnly) {
+      this.loadModels();
+    }
+    this.connected = true;
+    if (this.follow) {
+      this.scrollDown();
+    }
   }
 
   private connect(): void {
@@ -321,6 +351,7 @@ export struct Chat {
     this.error = '';
     this.failed = false;
     this.connected = false;
+    this.shared = this.connection();
     this.stream = new ThreadStream(this.chat, {
       changed: (state: ChatState) => this.update(state),
       receipt: (action: string, success: boolean) => {
@@ -345,7 +376,7 @@ export struct Chat {
         this.updateTimer = -1;
         this.connected = false;
         this.failed = true;
-        if (!this.pending && !this.chat.projectId && /连接已断开|连接失败|无法连接会话|加载会话超时/.test(reason)) {
+        if ((!this.shared || this.shared.isReady()) && !this.pending && !this.chat.projectId && /连接已断开|连接失败|无法连接会话|加载会话超时/.test(reason)) {
           this.reconnectTimer = setTimeout(() => this.connect(), this.delay);
           this.delay = Math.min(this.delay * 2, 30000);
         }
@@ -353,7 +384,7 @@ export struct Chat {
         this.uploadPercent = -1;
         this.error = reason;
       }
-    }, this.connection?.());
+    }, this.shared);
     this.stream.open(this.client);
   }
 
@@ -575,7 +606,7 @@ export struct Chat {
         Text(message.text || (message.streaming ? '…' : '（非文本消息）')).fontSize(16).fontColor(ink)
           .lineHeight(24).copyOption(CopyOptions.LocalDevice)
       }
-    }.padding(message.role === 'user' ? 13 : 2).borderRadius(20).alignItems(HorizontalAlign.Start)
+    }.padding(message.role === 'user' ? 13 : { left: 4, right: 4, top: 2, bottom: 2 }).borderRadius(20).alignItems(HorizontalAlign.Start)
     .backgroundColor(message.role === 'user' ? bubble : Color.Transparent)
     .constraintSize({ maxWidth: message.role === 'user' ? '88%' : '100%' })
   }
@@ -719,11 +750,11 @@ export struct Chat {
           .onClick(() => { this.htmlOpen = false; })
       }.width('100%')
       Web({ src: this.htmlSource, controller: this.web }).layoutWeight(1).width('100%')
-    }.width('100%').height('100%').padding(16).backgroundColor(bg)
+    }.width('100%').height('100%').padding({ left: 20, right: 20, top: 16, bottom: 16 }).backgroundColor(bg)
   }
 
   private gitStream(): ShellStream | undefined {
-    return this.connection?.();
+    return this.connection();
   }
 
   @Builder
@@ -774,70 +805,76 @@ export struct Chat {
             .bindSheet($$this.workspaceOpen, this.workspaceSheet(), { height: '94%', showClose: true })
         }
       }.width('100%')
-      if (this.error) {
-        Notice({ message: this.error, tone: 'danger' })
-      }
-      if (this.connected) {
-        Row({ space: 8 }) {
-          Button(this.work.tasks.length || this.work.agents.length || this.queue.length ?
-            t('任务 ', 'Tasks ') + (this.work.tasks.length + this.work.agents.length) + t(' · 队列 ', ' · Queue ') + this.queue.length :
-            t('活动', 'Activity'))
-            .fontSize(13).height(32).fontColor(muted).backgroundColor(surfaceAlt)
-            .onClick(() => { this.workOpen = true; })
-            .bindSheet($$this.workOpen, this.activitySheet(), { height: '90%', showClose: true })
-          if (this.work.items.length) {
-            Text(activityTitle(this.work.items[0])).fontSize(13).fontColor(muted).maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1).onClick(() => { this.workOpen = true; })
-          } else {
-            Blank()
-          }
-          if (!this.chat.readOnly) {
-            Button(this.plan ? t('计划中', 'Planning') : t('计划', 'Plan')).height(32).fontSize(13).padding({ left: 12, right: 12 })
-              .fontColor(this.plan ? Color.White : accent).backgroundColor(this.plan ? accent : surfaceAlt)
-              .enabled(!this.activeRun && !this.pending && !this.planId)
-              .onClick(() => this.act({ type: 'thread.interaction-mode.set', interactionMode: this.plan ? 'default' : 'plan' }))
-          }
-        }.width('100%')
-      }
-      if (this.connected && this.messages.length === 0) {
-        Blank().layoutWeight(1)
-        Text(this.chat.readOnly ? t('暂无消息', 'No messages') : t('想做些什么？', 'What would you like to do?'))
-          .fontColor(ink).fontWeight(FontWeight.Medium).fontSize(22)
-      }
-      List({ space: 12, scroller: this.scroller }) {
-        LazyForEach(this.source, (message: Message) => {
-          ListItem() {
-            Row() {
-              this.bubble(message)
-            }.width('100%').justifyContent(message.role === 'user' ? FlexAlign.End : FlexAlign.Start)
-          }
-        }, (m: Message) => JSON.stringify([m.id, m.updatedAt, m.streaming, m.text.length, m.attachments?.length]))
-      }.width('100%').layoutWeight(1).scrollBar(BarState.Off)
-      .onScrollFrameBegin((offset: number) => {
-        if (offset < 0) {
-          this.follow = false;
+      Column({ space: 12 }) {
+        if (this.error) {
+          Notice({ message: this.error, tone: 'danger' })
         }
-        return { offsetRemain: offset };
-      })
-      .onReachEnd(() => { this.follow = true; })
-      if (!this.follow) {
-        Button(t('回到最新', 'Jump to latest')).backgroundColor(surface).fontColor(accent).onClick(() => {
-          this.follow = true;
-          this.scrollDown();
+        if (this.connected) {
+          Row({ space: 8 }) {
+            Button(this.work.tasks.length || this.work.agents.length || this.queue.length ?
+              t('任务 ', 'Tasks ') + (this.work.tasks.length + this.work.agents.length) + t(' · 队列 ', ' · Queue ') + this.queue.length :
+              t('活动', 'Activity'))
+              .fontSize(13).height(32).fontColor(muted).backgroundColor(surfaceAlt)
+              .onClick(() => { this.workOpen = true; })
+              .bindSheet($$this.workOpen, this.activitySheet(), { height: '90%', showClose: true })
+            if (this.work.items.length) {
+              Text(activityTitle(this.work.items[0])).fontSize(13).fontColor(muted).maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1).onClick(() => { this.workOpen = true; })
+            } else {
+              Blank()
+            }
+            if (!this.chat.readOnly) {
+              Button(this.plan ? t('计划中', 'Planning') : t('计划', 'Plan')).height(32).fontSize(13).padding({ left: 12, right: 12 })
+                .fontColor(this.plan ? Color.White : accent).backgroundColor(this.plan ? accent : surfaceAlt)
+                .enabled(!this.activeRun && !this.pending && !this.planId)
+                .onClick(() => this.act({ type: 'thread.interaction-mode.set', interactionMode: this.plan ? 'default' : 'plan' }))
+            }
+          }.width('100%')
+        }
+        if (this.connected && this.messageCount === 0) {
+          Blank().layoutWeight(1)
+          Text(this.chat.readOnly ? t('暂无消息', 'No messages') : t('想做些什么？', 'What would you like to do?'))
+            .fontColor(ink).fontWeight(FontWeight.Medium).fontSize(22)
+        }
+        if (!this.connected && !this.failed && !this.messageCount) {
+          CenteredLoading()
+        }
+        List({ space: 12, scroller: this.scroller }) {
+          LazyForEach(this.source, (message: Message) => {
+            ListItem() {
+              Row() {
+                this.bubble(message)
+              }.width('100%').justifyContent(message.role === 'user' ? FlexAlign.End : FlexAlign.Start)
+            }
+          }, (m: Message) => JSON.stringify([m.id, m.updatedAt, m.streaming, m.text.length, m.attachments?.length]))
+        }.width('100%').layoutWeight(1).scrollBar(BarState.Off)
+        .visibility(!this.connected && !this.failed && !this.messageCount ? Visibility.None : Visibility.Visible)
+        .onScrollFrameBegin((offset: number) => {
+          if (offset < 0) {
+            this.follow = false;
+          }
+          return { offsetRemain: offset };
         })
-      }
-      if (!this.chat.readOnly) {
-        if (this.approvals.length) {
-          ApprovalCard({ item: this.approvals[0], locked: this.pending || !this.connected,
-            reply: (id: string, decision: string) => this.reply(id, decision) })
+        .onReachEnd(() => { this.follow = true; })
+        if (!this.follow) {
+          Button(t('回到最新', 'Jump to latest')).backgroundColor(surface).fontColor(accent).onClick(() => {
+            this.follow = true;
+            this.scrollDown();
+          })
         }
-        if (!this.approvals.length) {
-          ForEach(this.work.prompts.slice(0, 1), (p: Prompt) => {
-            QuestionCard({ prompt: p, locked: this.pending || !this.connected, reply: (a: Action) => this.act(a) })
-          }, (p: Prompt) => p.requestId)
+        if (!this.chat.readOnly) {
+          if (this.approvals.length) {
+            ApprovalCard({ item: this.approvals[0], locked: this.pending || !this.connected,
+              reply: (id: string, decision: string) => this.reply(id, decision) })
+          }
+          if (!this.approvals.length) {
+            ForEach(this.work.prompts.slice(0, 1), (p: Prompt) => {
+              QuestionCard({ prompt: p, locked: this.pending || !this.connected, reply: (a: Action) => this.act(a) })
+            }, (p: Prompt) => p.requestId)
+          }
+          this.composer()
         }
-        this.composer()
-      }
+      }.width('100%').layoutWeight(1).padding({ left: 4, right: 4 })
     }.width('100%').height('100%')
     .bindSheet($$this.htmlOpen, this.htmlSheet(), { height: '90%', showClose: true })
   }

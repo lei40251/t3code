@@ -1,3 +1,4 @@
+import { RefreshButton, CenteredLoading } from './Loading';
 import { lineRef } from '../Tools';
 import { t } from '../Appearance';
 import { Notice } from '../Notice';
@@ -39,6 +40,7 @@ export struct Workspace {
   @State private changes: DiffStat[] = [];
   @State private lines: string[] = [];
   @State private truncated: boolean = false;
+  @State private refreshing: boolean = false;
   @State private loading: boolean = false;
   @State private error: string = '';
   @State private page: number = 0;
@@ -63,16 +65,19 @@ export struct Workspace {
     this.refresh();
   }
 
-  private async refresh(): Promise<void> {
+  private async refresh(manual: boolean = false): Promise<void> {
+    this.refreshing = manual;
     const version = ++this.version;
     this.error = '';
-    this.page = 0;
-    this.anchor = '';
-    this.comment = '';
-    this.lines = [];
-    this.entries = [];
-    this.changes = [];
-    this.truncated = false;
+    if (!manual) {
+      this.page = 0;
+      this.anchor = '';
+      this.comment = '';
+      this.lines = [];
+      this.entries = [];
+      this.changes = [];
+      this.truncated = false;
+    }
     if (this.tab === '终端') {
       this.loading = false;
       return;
@@ -114,7 +119,9 @@ export struct Workspace {
       }
     } finally {
       if (version === this.version) {
+        this.page = Math.min(this.page, Math.max(0, Math.ceil(this.count() / pageSize) - 1));
         this.loading = false;
+        this.refreshing = false;
       }
     }
   }
@@ -237,7 +244,7 @@ export struct Workspace {
           }
           Text(this.patch?.path || this.file || (this.tab === '文件' ? this.directory || '根目录' : '未提交更改'))
             .fontSize(15).fontColor(ink).layoutWeight(1).maxLines(3).wordBreak(WordBreak.BREAK_ALL)
-          Button('刷新').fontSize(14).height(34).backgroundColor(blue).enabled(!this.loading).onClick(() => this.refresh())
+          RefreshButton({ loading: this.refreshing, disabled: this.loading, tap: () => { this.refresh(true); } })
         }.width('100%')
         if (this.patch && this.review) {
           Text(this.anchor || t('点按差异行添加评审意见', 'Tap a diff line to review')).fontSize(13).fontColor(blue)
@@ -250,8 +257,8 @@ export struct Workspace {
             }
           }
         }
-        if (this.loading) {
-          LoadingProgress().width(32).height(32)
+        if (this.loading && !this.refreshing) {
+          CenteredLoading()
         } else if (this.error) {
           Notice({ message: this.error, tone: 'danger' })
         } else if (!this.count()) {
@@ -271,6 +278,6 @@ export struct Workspace {
           }
         }
       }
-    }.height('100%').width('100%').padding(16).alignItems(HorizontalAlign.Start).backgroundColor(bg)
+    }.height('100%').width('100%').padding({ left: 20, right: 20, top: 16, bottom: 16 }).alignItems(HorizontalAlign.Start).backgroundColor(bg)
   }
 }

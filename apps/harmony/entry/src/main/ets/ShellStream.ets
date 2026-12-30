@@ -168,6 +168,7 @@ export class ShellStream {
   private closed = false;
   private timer = -1;
   private ready = false;
+  private probeTimer = -1;
   private serial = 1;
   private authSnapshots = new Set<string>();
   private calls = new Map<string, (exit?: Exit) => void>();
@@ -178,6 +179,29 @@ export class ShellStream {
 
   isReady(): boolean {
     return this.ready && !this.closed;
+  }
+
+  cancelProbe(): void {
+    if (this.probeTimer === -1) return;
+    clearTimeout(this.probeTimer);
+    this.probeTimer = -1;
+  }
+
+  // A suspended socket may still look open until the next network round trip.
+  probe(stale: () => void): void {
+    if (!this.isReady()) return;
+    this.cancelProbe();
+    const timeout = setTimeout(() => {
+      this.probeTimer = -1;
+      stale();
+    }, 6000);
+    this.probeTimer = timeout;
+    this.socket.send('{"_tag":"Ping"}').catch(() => false).then((sent: boolean) => {
+      if (!sent && this.probeTimer === timeout) {
+        this.cancelProbe();
+        stale();
+      }
+    });
   }
 
   waitReady(): Promise<void> {
@@ -296,6 +320,7 @@ export class ShellStream {
       return;
     }
     this.closed = true;
+    this.cancelProbe();
     const waiters = this.readyWaiters;
     this.readyWaiters = [];
     waiters.forEach((waiter: (ok: boolean) => void) => waiter(false));
@@ -310,7 +335,7 @@ export class ShellStream {
   }
 
   async open(client: T3Client, shell: Shell, changed: (shell: Shell) => void,
-    alert: (status: string, id: string, title: string) => void, lost: () => void, connected: () => void): Promise<void> {
+    alert: (status: string, id: string, title: string) => void, lost: () => void, connected: () => void, prepared?: Promise<string>): Promise<void> {
     const fail = (): void => {
       if (!this.closed) {
         this.close();
@@ -330,11 +355,12 @@ export class ShellStream {
     let current = shell;
     this.timer = setTimeout(fail, 25000);
     try {
-      const address = await client.socketUrl();
+      const address = (await prepared) || await client.socketUrl();
       if (this.closed) {
         return;
       }
       this.socket.on('open', () => {
+        if (this.closed) return;
         this.ready = true;
         const waiters = this.readyWaiters;
         this.readyWaiters = [];
@@ -352,6 +378,7 @@ export class ShellStream {
         try {
           const raw = typeof data === 'string' ? data : util.TextDecoder.create().decodeToString(new Uint8Array(data));
           const frame = JSON.parse(raw) as Frame;
+          this.cancelProbe();
           if (frame.requestId && frame.requestId !== '1') {
             if (this.watches.has(frame.requestId)) {
               if (frame._tag === 'Chunk') {
@@ -419,7 +446,7 @@ export class ShellStream {
           fail();
         }
       });
-      await this.socket.connect(address);
+      await this.socket.connect(address, { pingInterval: 20, pongTimeout: 10 });
     } catch {
       fail();
     }

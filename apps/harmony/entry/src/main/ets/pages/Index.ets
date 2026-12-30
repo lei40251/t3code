@@ -1,3 +1,5 @@
+import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
+import { RefreshButton, CenteredLoading } from './Loading';
 import { Welcome } from './Welcome';
 import { Icon } from './Icon';
 import { EmptyState, Notice } from '../Notice';
@@ -12,7 +14,8 @@ import { ConnectPanel } from './ConnectPanel';
 import { Computer } from '../Connect';
 import { Host, catalog, session, remember, forget, saveHosts } from '../Connections';
 import { ServerPanel } from './ServerPanel';
-import { common } from '@kit.AbilityKit';
+import { common, wantAgent } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { ShellStream, notifyStatus } from '../ShellStream';
 import { scanBarcode } from '@kit.ScanKit';
@@ -59,6 +62,7 @@ struct Index {
   @State alerts: boolean = false;
   @State offline: boolean = false;
   private sync?: ShellStream;
+  @State private streamReady: boolean = false;
   private retry = -1;
   private delay = 1500;
   @State hosts: Host[] = [];
@@ -73,7 +77,8 @@ struct Index {
   @StorageProp('lang') lang: string = 'zh';
   @State connectTunnel: boolean = false;
   @State toolsOpen: boolean = false;
-  @State automationOpen: boolean = false;
+  private automationPanel: boolean = false;
+  @State private changingAlerts: boolean = false;
   @StorageProp('pendingThread') @Watch('systemChanged') pendingThread: string = '';
   @StorageProp('pendingLink') @Watch('systemChanged') pendingLink: string = '';
   @StorageProp('launchAction') @Watch('systemChanged') launchAction: string = '';
@@ -97,7 +102,23 @@ struct Index {
   private client?: T3Client;
   private network?: connection.NetConnection;
   private networkTimer = -1;
-  @State route: string = '';
+  private route: string = '';
+  @State private streamGeneration: number = 0;
+  private hidden: boolean = false;
+  private suspendRequest: number = -1;
+  private backgroundGeneration = 0;
+  private connectionTask = -1;
+  private taskCancelled = (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
+    if (info.id !== this.connectionTask) return;
+    this.connectionTask = -1;
+    clearTimeout(this.retry);
+    console.info('T3 background connection cancelled: ' + info.reason);
+  };
+  private taskSuspended = (info: backgroundTaskManager.ContinuousTaskSuspendInfo): void => {
+    if (info.continuousTaskId === this.connectionTask) {
+      console.info('T3 background connection suspended: ' + info.suspendReason);
+    }
+  };
   private pending?: Pairing;
 
   private async activate(client: T3Client, environmentId: string, label: string): Promise<void> {
@@ -128,18 +149,25 @@ struct Index {
     this.busy = false;
     this.sync?.close();
     this.sync = undefined;
+    this.streamReady = false;
     await this.load(snapshot);
     if (!this.error) this.error = warning;
   }
 
   aboutToAppear(): void {
     try {
+      backgroundTaskManager.on('continuousTaskCancel', this.taskCancelled);
+      backgroundTaskManager.on('continuousTaskSuspend', this.taskSuspended);
+    } catch (err) {
+      console.warn('T3 background events unavailable: ' + (err as BusinessError).code);
+    }
+    try {
       this.network = connection.createNetConnection();
       this.network.on('netAvailable', () => {
         clearTimeout(this.networkTimer);
         if (this.connected) {
           this.networkTimer = setTimeout(() => {
-            if (this.connected && !this.busy) {
+            if (this.connected && !this.busy && !this.hidden) {
               this.load();
             }
           }, 700);
@@ -159,7 +187,7 @@ struct Index {
       this.hosts = saved.hosts;
       const last = saved.hosts.find((h: Host) => h.id === saved.active);
       if (last) {
-        await this.choose(last);
+        await this.choose(last, true);
       }
     } catch {
       this.error = '无法读取安全存储，请解锁设备后重试。';
@@ -168,13 +196,15 @@ struct Index {
     }
   }
 
-  private async choose(host: Host): Promise<void> {
+  private async choose(host: Host, restoring: boolean = false): Promise<void> {
     this.busy = true;
     try {
       const client = new T3Client(host.origin);
       client.restore(await session(host.id));
       client.routes(host);
-      await saveHosts(this.hosts, host.id);
+      if (!restoring) {
+        await saveHosts(this.hosts, host.id);
+      }
       this.current = host;
       this.target = host.origin;
       this.client = client;
@@ -243,10 +273,12 @@ struct Index {
   }
 
   private async toggleAlerts(): Promise<void> {
+    if (this.changingAlerts) return;
     if (this.alerts) {
       this.alerts = false;
       return;
     }
+    this.changingAlerts = true;
     this.error = '';
     const client = this.client;
     try {
@@ -261,32 +293,138 @@ struct Index {
       }
     } catch {
       this.error = '请在系统设置中允许通知。';
+    } finally {
+      this.changingAlerts = false;
     }
   }
 
   private scheduleRetry(): void {
     this.offline = true;
     clearTimeout(this.retry);
+    if (this.hidden && this.suspendRequest < 0 && this.connectionTask < 0) return;
     this.retry = setTimeout(() => this.load(), this.delay);
     this.delay = Math.min(this.delay * 2, 30000);
   }
 
   private updateShell(snapshot: Shell): void {
     this.shell = snapshot;
+    if (this.hidden && this.suspendRequest >= 0 && !this.hasActiveRuns()) this.endBackgroundSync();
     if (!snapshot.projects.some((p: Project) => p.id === this.selected)) {
       this.selected = '';
     }
   }
 
   aboutToDisappear(): void {
+    try {
+      backgroundTaskManager.off('continuousTaskCancel', this.taskCancelled);
+      backgroundTaskManager.off('continuousTaskSuspend', this.taskSuspended);
+    } catch {
+      // Registration may have been denied by the system.
+    }
     clearTimeout(this.networkTimer);
     this.network?.unregister(() => {});
     this.disconnect();
   }
 
+  onPageHide(): void {
+    if (this.hidden) return;
+    this.hidden = true;
+    clearTimeout(this.networkTimer);
+    this.sync?.cancelProbe();
+    if (this.connected && this.sync && !this.offline) {
+      this.startConnectionTask(++this.backgroundGeneration);
+    } else {
+      this.startShortSync();
+    }
+  }
+
+  private async startConnectionTask(generation: number): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    try {
+      const request = new backgroundTaskManager.ContinuousTaskRequest();
+      request.backgroundTaskModes = [backgroundTaskManager.BackgroundTaskMode.MODE_MULTI_DEVICE_CONNECTION];
+      request.backgroundTaskSubmodes = [backgroundTaskManager.BackgroundTaskSubmode.SUBMODE_NORMAL_NOTIFICATION];
+      request.wantAgent = await wantAgent.getWantAgent({
+        wants: [{ bundleName: context.abilityInfo.bundleName, abilityName: context.abilityInfo.name }],
+        actionType: wantAgent.OperationType.START_ABILITY,
+        requestCode: 2,
+        actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+      });
+      if (generation !== this.backgroundGeneration) return;
+      const result = await backgroundTaskManager.startBackgroundRunning(context, request);
+      const id = result.continuousTaskId;
+      if (id === undefined) throw new Error('Missing continuous task ID');
+      // The user may already be back in the app when the OS grants the request.
+      if (generation !== this.backgroundGeneration) {
+        await backgroundTaskManager.stopBackgroundRunning(context, id);
+        return;
+      }
+      this.connectionTask = id;
+      console.info('T3 background connection started: ' + id);
+    } catch (err) {
+      console.warn('T3 background connection unavailable: ' + (err as BusinessError).code);
+      if (generation === this.backgroundGeneration) this.startShortSync();
+    }
+  }
+
+  private startShortSync(): void {
+    if (!this.connected || this.suspendRequest >= 0) return;
+    if (!this.chat && !this.busy && !this.hasActiveRuns()) return;
+    try {
+      const task = backgroundTaskManager.requestSuspendDelay('同步会话消息和任务状态', () => {
+        if (this.suspendRequest === task.requestId) this.endBackgroundSync();
+      });
+      this.suspendRequest = task.requestId;
+    } catch {
+      // The system may have exhausted this app's transient task quota.
+      this.suspendRequest = -1;
+    }
+  }
+
+  private hasActiveRuns(): boolean {
+    return this.shell.threads.some((thread: Thread) =>
+      ['preparing', 'starting', 'running'].includes(thread.status));
+  }
+
+  private endBackgroundSync(): void {
+    this.backgroundGeneration++;
+    if (this.connectionTask >= 0) {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const taskId = this.connectionTask;
+      this.connectionTask = -1;
+      backgroundTaskManager.stopBackgroundRunning(context, taskId).then(() => {
+        console.info('T3 background connection stopped: ' + taskId);
+      }).catch((err: BusinessError) => {
+        console.warn('T3 background connection stop failed: ' + err.code);
+      });
+    }
+    if (this.suspendRequest < 0) return;
+    const id = this.suspendRequest;
+    this.suspendRequest = -1;
+    if (this.hidden) clearTimeout(this.retry);
+    try {
+      backgroundTaskManager.cancelSuspendDelay(id);
+    } catch {
+      // The OS may already have reclaimed the task.
+    }
+  }
+
   onPageShow(): void {
-    if (this.connected && (this.offline || this.current?.tunnel)) {
+    const resumed = this.hidden;
+    this.hidden = false;
+    this.endBackgroundSync();
+    const sync = this.sync;
+    if (this.connected && (this.offline || (this.current?.tunnel && this.route === this.current.tunnel))) {
       this.load();
+    }
+    if (resumed && sync?.isReady()) {
+      sync.probe(() => {
+        if (this.sync !== sync) return;
+        sync.close();
+        this.streamReady = false;
+        this.offline = true;
+        this.load();
+      });
     }
     this.handleSystem();
   }
@@ -442,9 +580,18 @@ struct Index {
       if (this.client) {
         clearTimeout(this.retry);
         const client = this.client;
-        const snapshot = initial ?? await client.snapshot();
+        let prepared: Promise<string> | undefined;
+        const snapshot = initial ?? await client.snapshot((origin: string) => {
+          // Only request a ticket after identity verification, and replace it on tunnel fallback.
+          if (this.client === client && (!this.sync?.isReady() || origin !== this.route)) {
+            prepared = client.socketUrl(origin).catch(() => '');
+          }
+        });
         if (this.client !== client) {
           return;
+        }
+        if (this.route !== client.origin) {
+          this.sync?.close();
         }
         this.target = client.origin;
         this.route = client.origin;
@@ -455,6 +602,8 @@ struct Index {
           sync?.close();
           sync = new ShellStream();
           this.sync = sync;
+          this.streamGeneration++;
+          this.streamReady = false;
           sync.open(client, snapshot, (next: Shell) => {
             this.delay = 1500;
             this.updateShell(next);
@@ -468,13 +617,19 @@ struct Index {
                 this.error = '无法发送通知，请检查系统通知权限。';
               });
             }
-          }, () => this.scheduleRetry(), () => {
+          }, () => {
+            this.streamReady = false;
+            this.scheduleRetry();
+          }, () => {
+            this.streamReady = true;
             if (this.archived) {
               this.loadArchive();
             }
-          });
+          }, prepared);
+          this.prefetch(sync, client);
+        } else if (this.archived) {
+          await this.loadArchive();
         }
-        this.prefetch(sync, client);
       }
     } catch (e) {
       const message = (e as Error).message ?? '';
@@ -512,8 +667,9 @@ struct Index {
   }
 
   private disconnect(): void {
+    this.endBackgroundSync();
     this.parents = [];
-    this.automationOpen = false;
+    this.automationPanel = false;
     this.archive = [];
     this.archiveRequest++;
     this.loadingArchive = false;
@@ -524,6 +680,7 @@ struct Index {
     clearTimeout(this.retry);
     this.sync?.close();
     this.sync = undefined;
+    this.streamReady = false;
     this.chat = undefined;
     this.alerts = false;
     this.offline = false;
@@ -555,6 +712,10 @@ struct Index {
   onBackPress(): boolean {
     if (this.drawerOpen) {
       this.drawerOpen = false;
+      return true;
+    }
+    if (this.toolsOpen) {
+      this.toolsOpen = false;
       return true;
     }
     if (this.loginOpen) {
@@ -601,7 +762,7 @@ struct Index {
   }
 
   private async loadArchive(): Promise<void> {
-    if (!this.sync) {
+    if (!this.sync?.isReady()) {
       return;
     }
     const id = ++this.archiveRequest;
@@ -678,14 +839,17 @@ struct Index {
     return (stamp.getMonth() + 1) + '/' + stamp.getDate();
   }
 
-  private threads(): Thread[] {
+  private threadFilter(): (thread: Thread) => boolean {
     const query = this.query.trim().toLowerCase();
     const hits = new Set(this.matches.map((m: Match) => m.threadId));
-    return (this.archived ? this.archive : this.shell.threads)
-      .filter((t: Thread) => (this.allProjects || t.projectId === this.selected) &&
-        (!query || t.title.toLowerCase().includes(query) || t.group?.name.toLowerCase().includes(query) || hits.has(t.id)) &&
-        (this.archived || (this.filter === '稍后' ? this.snoozed(t) :
-          (query || !this.snoozed(t)) && (this.filter !== '未读' || this.unread(t)))))
+    return (t: Thread) => (this.allProjects || t.projectId === this.selected) &&
+      (!query || t.title.toLowerCase().includes(query) || t.group?.name.toLowerCase().includes(query) || hits.has(t.id)) &&
+      (this.archived || (this.filter === '稍后' ? this.snoozed(t) :
+        (!!query || !this.snoozed(t)) && (this.filter !== '未读' || this.unread(t))));
+  }
+
+  private threads(): Thread[] {
+    return (this.archived ? this.archive : this.shell.threads).filter(this.threadFilter())
       .sort((a: Thread, b: Thread) => Number(!!b.pinnedAt) - Number(!!a.pinnedAt) ||
         b.updatedAt.localeCompare(a.updatedAt));
   }
@@ -731,7 +895,17 @@ struct Index {
 
   @Builder
   toolsPanel() {
-    if (this.sync && this.client) {
+    if (!this.streamReady) {
+      Column() {
+        if (this.error || this.offline) {
+          Notice({ message: this.error || t('列表同步中断，正在重连…', 'Sync interrupted, reconnecting…'), tone: 'muted' })
+        } else {
+          CenteredLoading()
+        }
+      }.width('100%').height('100%').padding(20).backgroundColor(bg)
+    } else if (this.automationPanel && this.sync) {
+      Automation({ stream: this.sync, projects: this.shell.projects, threads: this.shell.threads })
+    } else if (this.sync && this.client) {
       Admin({ stream: this.sync, client: this.client, initialTab: this.page === 'usage' ? 4 : 0, projects: this.shell.projects,
         thread: this.shell.threads.find((item: Thread) => item.id === this.selected) })
     }
@@ -909,19 +1083,11 @@ struct Index {
           }, (host: Host) => host.id)
         }
       }.width('100%').alignItems(HorizontalAlign.Start).enabled(!this.busy)
-    }.layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+    }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
   }
 
   @Builder
   projects() {
-    Row({ space: 6 }) {
-      this.menuButton()
-      Text(t('项目', 'Projects')).fontSize(26).fontWeight(FontWeight.Bold).fontColor(ink).layoutWeight(1)
-      if (this.client?.canOperate) {
-        Button(t('添加项目', 'Add project')).fontSize(14).height(36).backgroundColor(surfaceAlt).fontColor(accent)
-          .onClick(() => this.manageItems([]))
-      }
-    }.width('100%')
     if (!this.busy && !this.error && this.shell.projects.length === 0) {
       EmptyState({ title: t('这台电脑还没有项目', 'No projects on this computer yet'),
         detail: t('在电脑端添加项目后，就可以在手机上开始会话。', 'Add a project on your computer to start threads from your phone.') })
@@ -971,6 +1137,7 @@ struct Index {
   private sidebarTitle(): string {
     if (this.page === 'settings') return t('设置', 'Settings');
     if (this.page === 'usage') return t('用量', 'Usage');
+    if (!this.allProjects && !this.selected) return t('项目', 'Projects');
     return this.allProjects ? (this.archived ? t('已归档', 'Archived') : this.filter !== '全部' ?
       t(this.filter, this.filter === '未读' ? 'Unread' : 'Later') : t('会话', 'Threads')) :
       this.shell.projects.find((p: Project) => p.id === this.selected)?.title ?? '';
@@ -992,7 +1159,7 @@ struct Index {
         Text(this.sidebarTitle())
           .fontSize(22).fontWeight(FontWeight.Bold).fontColor(ink).maxLines(1).layoutWeight(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (this.page === 'threads' && !this.selecting) {
+        if (this.page === 'threads' && (this.allProjects || this.selected) && !this.selecting) {
           Icon({ src: $r('app.media.ui_search'), label: t('搜索', 'Search'), tap: () => { this.searching = true; } })
         }
       }
@@ -1002,6 +1169,11 @@ struct Index {
             .filter((v: Thread) => this.checked.includes(v.id))))
         Button(t('取消', 'Cancel')).height(34).fontSize(14).fontColor(accent).backgroundColor(surfaceAlt)
           .onClick(() => { this.selecting = false; this.checked = []; })
+      } else if (this.page === 'threads' && !this.allProjects && !this.selected) {
+        if (this.client?.canOperate) {
+          Button(t('添加项目', 'Add project')).fontSize(14).height(36).backgroundColor(surfaceAlt).fontColor(accent)
+            .onClick(() => this.manageItems([]))
+        }
       } else if (this.page === 'threads') {
         Button({ type: ButtonType.Circle }) {
           Image($r('app.media.ui_filter')).width(24).height(24)
@@ -1013,9 +1185,7 @@ struct Index {
 
   @Builder
   sessions() {
-    if (this.loadingArchive && this.archived) {
-      LoadingProgress().width(22).height(22)
-    } else if (!this.threads().length) {
+    if (!(this.archived ? this.archive : this.shell.threads).some(this.threadFilter())) {
       EmptyState({
         title: this.query ? t('没有匹配的会话', 'No matching threads') : this.archived ?
           t('暂无已归档的会话', 'No archived threads') : t('暂无会话', 'No threads yet'),
@@ -1066,7 +1236,7 @@ struct Index {
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           }.width('100%').padding({ left: 12, right: 12, top: this.listStyle === 'compact' ? 9 : 13, bottom: this.listStyle === 'compact' ? 9 : 13 })
           .backgroundColor(this.chat?.id === thread.id ? selected : surfaceAlt).borderRadius(18)
-        }.enabled(!this.busy).onClick(() => this.openThread(thread))
+        }.enabled(!this.busy || !!this.sync?.isReady()).onClick(() => this.openThread(thread))
         .gesture(LongPressGesture().onAction(() => {
           if (this.client?.canOperate && !this.selecting) this.manageItems([thread]);
         }))
@@ -1103,7 +1273,7 @@ struct Index {
           })
         }, (p: Project) => p.id)
       }.layoutWeight(1).scrollBar(BarState.Off)
-    }.width('100%').height('100%').padding({ left: 16, right: 16, top: 18, bottom: 16 })
+    }.width('100%').height('100%').padding({ left: 20, right: 20, top: 18, bottom: 16 })
     .alignItems(HorizontalAlign.Start).backgroundColor(bg)
   }
 
@@ -1161,13 +1331,24 @@ struct Index {
 
   @Builder
   drawerRow(label: string, icon: Resource, active: boolean, destructive: boolean, action: () => void) {
-    Row({ space: 14 }) {
-      Image(icon).width(21).height(21).opacity(active ? 1 : 0.78)
-      Text(label).fontSize(16).fontWeight(active ? FontWeight.Bold : FontWeight.Medium)
-        .fontColor(destructive ? danger : active ? accent : ink).layoutWeight(1)
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 14 }) {
+        Image(icon).width(21).height(21).opacity(active ? 1 : 0.78)
+        Text(label).fontSize(16).fontWeight(active ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(destructive ? danger : active ? accent : ink).layoutWeight(1)
+      }.width('100%')
     }.width('100%').height(48).padding({ left: 16, right: 12 }).borderRadius(16)
-    .backgroundColor(active ? accentSoft : Color.Transparent)
-    .onClick(action)
+    .backgroundColor(active ? accentSoft : Color.Transparent).accessibilityText(label)
+    .enabled(!destructive || !this.busy)
+    .onClick(() => {
+      this.drawerOpen = false;
+      action();
+    })
+  }
+
+  private openTools(automation: boolean): void {
+    this.automationPanel = automation;
+    this.toolsOpen = true;
   }
 
   @Builder
@@ -1180,45 +1361,55 @@ struct Index {
   drawer() {
     Column() {
       Row({ space: 6 }) {
-        Row({ space: 12 }) {
-          Row() {
-            Image($r('app.media.ui_computer')).width(23).height(23)
-          }.width(44).height(44).borderRadius(15).backgroundColor(accentSoft).justifyContent(FlexAlign.Center)
-          Column({ space: 4 }) {
-            Text(this.current?.name || this.target || t('服务器', 'Server')).fontSize(16)
-              .fontWeight(FontWeight.Bold).fontColor(ink).maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Row({ space: 6 }) {
-              Column().width(7).height(7).borderRadius(4).backgroundColor(this.offline ? muted : success)
-              Text(this.offline ? t('重连中', 'Reconnecting') : t('已连接', 'Connected')).fontSize(12).fontColor(muted)
-            }
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Text('›').fontSize(21).fontColor(muted)
-        }.layoutWeight(1).onClick(() => { this.drawerOpen = false; this.settings = true; })
-        Icon({ src: $r('app.media.ui_refresh'), label: t('刷新', 'Refresh'), glyphSize: 19,
-          tap: () => { this.drawerOpen = false; this.load(); } })
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 12 }) {
+            Row() {
+              Image($r('app.media.ui_computer')).width(23).height(23)
+            }.width(44).height(44).borderRadius(15).backgroundColor(accentSoft).justifyContent(FlexAlign.Center)
+            Column({ space: 4 }) {
+              Text(this.current?.name || this.target || t('服务器', 'Server')).fontSize(16)
+                .fontWeight(FontWeight.Bold).fontColor(ink).maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Row({ space: 6 }) {
+                Column().width(7).height(7).borderRadius(4).backgroundColor(this.offline ? muted : success)
+                Text(this.offline ? t('重连中', 'Reconnecting') : t('已连接', 'Connected')).fontSize(12).fontColor(muted)
+              }
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+            Text('›').fontSize(21).fontColor(muted)
+          }.width('100%')
+        }.layoutWeight(1).padding(0).height(48).borderRadius(14).backgroundColor(Color.Transparent)
+        .onClick(() => { this.drawerOpen = false; this.settings = true; })
+        RefreshButton({ loading: this.busy || this.loadingArchive, tap: () => { this.load(); } })
       }.width('100%').padding({ left: 8, top: 10, bottom: 18 })
       Divider().color(track)
       Scroll() {
         Column({ space: 3 }) {
           this.drawerSection(t('工作区', 'Workspace'))
           this.drawerRow(t('全部会话', 'All threads'), $r('app.media.ui_threads'),
-            this.page === 'threads' && this.allProjects && !this.archived, false, () => { this.drawerOpen = false; this.showList('threads'); })
+            this.page === 'threads' && this.allProjects && !this.archived, false, () => { this.showList('threads'); })
           this.drawerRow(t('项目', 'Projects'), $r('app.media.ui_folder'),
-            this.page === 'threads' && !this.allProjects && !this.archived, false, () => { this.drawerOpen = false; this.showList('projects'); })
+            this.page === 'threads' && !this.allProjects && !this.archived, false, () => { this.showList('projects'); })
           this.drawerRow(t('已归档', 'Archived'), $r('app.media.ui_archive'),
-            this.page === 'threads' && this.archived, false, () => { this.drawerOpen = false; this.showList('archive'); })
+            this.page === 'threads' && this.archived, false, () => { this.showList('archive'); })
           this.drawerSection(t('工具与偏好', 'Tools & preferences'))
-          this.drawerRow(t('工具', 'Tools'), $r('app.media.ui_tool'), false, false, () => { this.drawerOpen = false; this.toolsOpen = true; })
-          this.drawerRow(t('自动化', 'Automation'), $r('app.media.ui_clock'), false, false, () => { this.drawerOpen = false; this.automationOpen = true; })
-          this.drawerRow(t('设置', 'Settings'), $r('app.media.ui_gear'), this.page === 'settings', false, () => { this.drawerOpen = false; this.page = 'settings'; })
-          this.drawerRow(this.alerts ? t('关闭通知', 'Disable notifications') : t('开启通知', 'Enable notifications'),
-            $r('app.media.ui_bell'), false, false, () => { this.drawerOpen = false; this.toggleAlerts(); })
+          this.drawerRow(t('工具', 'Tools'), $r('app.media.ui_tool'), false, false, () => this.openTools(false))
+          this.drawerRow(t('自动化', 'Automation'), $r('app.media.ui_clock'), false, false, () => this.openTools(true))
+          this.drawerRow(t('设置', 'Settings'), $r('app.media.ui_gear'), this.page === 'settings', false, () => { this.page = 'settings'; })
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 14 }) {
+              Image($r('app.media.ui_bell')).width(21).height(21).opacity(0.78)
+              Text(t('通知', 'Notifications')).fontSize(16).fontWeight(FontWeight.Medium).fontColor(ink).layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.alerts }).selectedColor(accent)
+                .hitTestBehavior(HitTestMode.None)
+            }.width('100%')
+          }.width('100%').height(48).padding({ left: 16, right: 12 })
+          .borderRadius(16).backgroundColor(Color.Transparent)
+          .accessibilityText(this.alerts ? t('关闭通知', 'Disable notifications') : t('开启通知', 'Enable notifications'))
+          .enabled(!this.changingAlerts).onClick(() => { this.toggleAlerts(); })
         }.width('100%').padding({ bottom: 12 })
       }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
       Divider().color(track).margin({ bottom: 8 })
       this.drawerRow(t('断开连接', 'Disconnect'), $r('app.media.ui_power'), false, true, () => {
-        this.drawerOpen = false;
         this.signOut();
       })
     }.width('84%').constraintSize({ maxWidth: 344 }).height('100%')
@@ -1243,10 +1434,10 @@ struct Index {
     if (event.keyCode === 2070) {
       if (this.drawerOpen) {
         this.drawerOpen = false;
+      } else if (this.toolsOpen) {
+        this.toolsOpen = false;
       } else if (this.chat) {
         this.leaveChat();
-      } else if (this.automationOpen) {
-        this.automationOpen = false;
       }
       return;
     }
@@ -1310,28 +1501,33 @@ struct Index {
         if (this.offline) {
           Notice({ message: t('列表同步中断，正在重连…', 'Sync interrupted, reconnecting…'), tone: 'muted' })
         }
-        if (this.page !== 'threads' || this.selected || this.allProjects) {
-          this.sidebarHeader()
-          Column({ space: 10 }) {
-            if (this.page === 'settings') {
-              SettingsPanel({ theme: this.theme, navStyle: this.navStyle, listStyle: this.listStyle, lang: this.lang })
-                .width('100%').layoutWeight(1)
-            } else if (this.page === 'usage') {
-              if (this.sync && this.client) {
-                Usage({ stream: this.sync, client: this.client!, reauth: () => {
-                  this.loginOpen = true;
-                  this.error = '';
-                } })
-              } else {
-                Blank()
-              }
+        this.sidebarHeader()
+        Column({ space: 10 }) {
+          if (this.page === 'settings') {
+            SettingsPanel({ theme: this.theme, navStyle: this.navStyle, listStyle: this.listStyle, lang: this.lang })
+              .width('100%').layoutWeight(1)
+          } else if (this.page === 'usage') {
+            if (this.streamReady && this.sync && this.client) {
+              Usage({ stream: this.sync, client: this.client!, reauth: () => {
+                this.loginOpen = true;
+                this.error = '';
+              } })
             } else {
-              this.sessions()
+              CenteredLoading()
             }
-          }.width('100%').layoutWeight(1).padding({ left: 4, right: 4 }).alignItems(HorizontalAlign.Start)
-        } else {
-          this.projects()
-        }
+          } else if (!this.selected && !this.allProjects) {
+            if (this.busy && !this.shell.projects.length) {
+              CenteredLoading()
+            } else {
+              this.projects()
+            }
+          } else if (this.archived ? !this.archive.length && (this.loadingArchive || (!this.streamReady && !this.error)) :
+            this.busy && !this.shell.threads.length) {
+            CenteredLoading()
+          } else {
+            this.sessions()
+          }
+        }.width('100%').layoutWeight(1).padding({ left: 4, right: 4 }).alignItems(HorizontalAlign.Start)
         Row() {
           this.navigation()
         }.width('100%').bindSheet($$this.toolsOpen, this.toolsPanel(), { height: '94%', showClose: true })
@@ -1339,25 +1535,19 @@ struct Index {
         SettingsPanel({ theme: this.theme, navStyle: this.navStyle, listStyle: this.listStyle, lang: this.lang })
           .width('100%').layoutWeight(1)
       } else {
-        if (this.busy) {
-          LoadingProgress().color(accent).width(24).height(24)
-        }
-        this.pairing()
+        Stack() {
+          this.pairing()
+          if (this.busy) {
+            LoadingProgress().color(accent).width(32).height(32)
+          }
+        }.width('100%').layoutWeight(1)
       }
     }.height('100%').width(this.wide && this.connected ? 304 : '100%')
     .alignItems(HorizontalAlign.Start).bindSheet($$this.settings, this.serverPanel(), { height: SheetSize.LARGE, showClose: true })
   }
 
   build() {
-    if (this.automationOpen && this.sync) {
-      Column() {
-        Automation({ stream: this.sync!, projects: this.shell.projects, threads: this.shell.threads,
-          close: () => { this.automationOpen = false; } })
-      }.width('100%').height('100%').padding({ top: 14 }).backgroundColor(bg)
-      .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
-      .focusable(true).defaultFocus(true)
-      .onKeyEvent((event: KeyEvent) => { this.handleKey(event); })
-    } else if (this.loginOpen) {
+    if (this.loginOpen) {
       this.cloudLogin()
     } else if (!this.connected && !this.target && !this.direct && !this.error) {
       Stack() {
@@ -1377,7 +1567,7 @@ struct Index {
           if (this.chat && this.client) {
             Column() {
               ForEach([this.chat], (conversation: Conversation) => {
-                Chat({ chat: conversation, client: this.client!, route: this.route, connection: () => this.sync,
+                Chat({ chat: conversation, client: this.client!, streamGeneration: this.streamGeneration, connection: () => this.sync,
                   back: () => this.leaveChat(),
                   openChild: (id: string, title: string) => this.openChild(id, title) })
               }, (conversation: Conversation) => conversation.id)

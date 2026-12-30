@@ -1,3 +1,4 @@
+import { RefreshButton, CenteredLoading } from './Loading';
 import { ShellStream } from '../ShellStream';
 import { Model, Project, Thread } from '../T3Client';
 import {
@@ -12,7 +13,7 @@ export struct Automation {
   @Require stream: ShellStream;
   @Require projects: Project[];
   @Require threads: Thread[];
-  @Require close: () => void;
+  @State private refreshing: boolean = false;
   @State private tab: number = 0;
   @State private tasks: ScheduledRow[] = [];
   @State private workflows: WorkflowRow[] = [];
@@ -36,7 +37,8 @@ export struct Automation {
     this.alive = false;
   }
 
-  private async load(): Promise<void> {
+  private async load(refresh: boolean = false): Promise<void> {
+    this.refreshing = refresh;
     this.loading = true;
     this.error = '';
     try {
@@ -52,12 +54,15 @@ export struct Automation {
         this.error = (e as Error).message || t('无法加载，请稍后重试。', 'Could not load. Try again.');
       }
     } finally {
-      if (this.alive) this.loading = false;
+      if (this.alive) {
+        this.loading = false;
+        this.refreshing = false;
+      }
     }
   }
 
   private switchTab(tab: number): void {
-    if (this.tab === tab) return;
+    if (this.loading || this.busy || this.tab === tab) return;
     this.tab = tab;
     this.notice = '';
     this.load();
@@ -230,14 +235,9 @@ export struct Automation {
   build() {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
-        Text(t('自动化', 'Automation')).fontSize(20).fontWeight(FontWeight.Bold).fontColor(ink).layoutWeight(1)
-        Button({ type: ButtonType.Circle }) {
-          Image($r('app.media.ui_refresh')).width(20).height(20)
-        }.width(40).height(40).padding(0).backgroundColor(Color.Transparent)
-          .accessibilityText(t('刷新', 'Refresh')).onClick(() => this.load())
-        Button(t('完成', 'Done')).height(34).fontSize(14).fontColor(accent).backgroundColor(surfaceAlt)
-          .onClick(() => { this.close(); })
-      }.width('100%')
+        Text(t('自动化', 'Automation')).fontSize(24).fontWeight(FontWeight.Bold).fontColor(ink).layoutWeight(1)
+        RefreshButton({ loading: this.refreshing, disabled: this.loading || this.busy, tap: () => { this.load(true); } })
+      }.width('100%').padding({ right: 56 })
       Row() {
         Button(t('定时任务', 'Scheduled')).layoutWeight(1).height(34).fontSize(14).padding(0).borderRadius(17)
           .backgroundColor(this.tab === 0 ? accent : Color.Transparent).fontColor(this.tab === 0 ? Color.White : ink)
@@ -251,36 +251,37 @@ export struct Automation {
       } else if (this.notice) {
         Notice({ message: this.notice, tone: 'info' })
       }
-      if (this.loading) {
-        LoadingProgress().width(32).height(32)
-      }
-      Scroll() {
-        Column({ space: 10 }) {
-          if (this.tab === 0) {
-            if (!this.creating) {
-              Button(t('新建定时任务', 'New scheduled task')).width('100%').height(38).backgroundColor(accent)
-                .fontColor(Color.White).onClick(() => { this.error = ''; this.creating = true; })
+      if (this.loading && !this.refreshing) {
+        CenteredLoading()
+      } else {
+        Scroll() {
+          Column({ space: 10 }) {
+            if (this.tab === 0) {
+              if (!this.creating) {
+                Button(t('新建定时任务', 'New scheduled task')).width('100%').height(38).backgroundColor(accent)
+                  .fontColor(Color.White).onClick(() => { this.error = ''; this.creating = true; })
+              } else {
+                this.createForm()
+              }
+              if (!this.tasks.length) {
+                EmptyState({ title: t('暂无定时任务', 'No scheduled tasks'),
+                  detail: t('用固定间隔自动运行指令，结果会出现在会话列表。', 'Run prompts on a fixed interval; results show up as threads.') })
+              }
+              ForEach(this.tasks, (task: ScheduledRow) => {
+                this.taskCard(task)
+              }, (task: ScheduledRow) => task.id + task.enabled + task.scheduleText + task.lastRunStatus)
             } else {
-              this.createForm()
+              if (!this.workflows.length) {
+                EmptyState({ title: t('暂无工作流运行', 'No workflow runs'),
+                  detail: t('从电脑端触发工作流后，可以在这里查看进度。', 'Start a workflow on your computer to track it here.') })
+              }
+              ForEach(this.workflows, (run: WorkflowRow) => {
+                this.workflowCard(run)
+              }, (run: WorkflowRow) => run.runId + run.status + run.detail)
             }
-            if (!this.tasks.length && !this.loading) {
-              EmptyState({ title: t('暂无定时任务', 'No scheduled tasks'),
-                detail: t('用固定间隔自动运行指令，结果会出现在会话列表。', 'Run prompts on a fixed interval; results show up as threads.') })
-            }
-            ForEach(this.tasks, (task: ScheduledRow) => {
-              this.taskCard(task)
-            }, (task: ScheduledRow) => task.id + task.enabled + task.scheduleText + task.lastRunStatus)
-          } else {
-            if (!this.workflows.length && !this.loading) {
-              EmptyState({ title: t('暂无工作流运行', 'No workflow runs'),
-                detail: t('从电脑端触发工作流后，可以在这里查看进度。', 'Start a workflow on your computer to track it here.') })
-            }
-            ForEach(this.workflows, (run: WorkflowRow) => {
-              this.workflowCard(run)
-            }, (run: WorkflowRow) => run.runId + run.status + run.detail)
-          }
-        }.width('100%').padding({ bottom: 30 })
-      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+          }.width('100%').padding({ bottom: 30 })
+        }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off).enabled(!this.loading)
+      }
     }.width('100%').height('100%').padding({ left: 20, right: 20, top: 16 }).backgroundColor(bg)
   }
 }

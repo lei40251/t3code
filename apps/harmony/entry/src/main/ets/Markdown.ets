@@ -172,7 +172,7 @@ export struct Markdown {
       }.width('100%')
       Web({ src: this.browserUrl, controller: this.browser }).layoutWeight(1).width('100%')
         .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mixedMode(MixedMode.None)
-    }.width('100%').height('100%').padding(12).backgroundColor(bg)
+    }.width('100%').height('100%').padding({ left: 20, right: 20, top: 12, bottom: 12 }).backgroundColor(bg)
   }
 
   @Builder

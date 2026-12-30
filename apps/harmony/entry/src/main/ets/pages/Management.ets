@@ -340,7 +340,7 @@ export struct Management {
         Row({ space: 8 }) {
           LoadingProgress().width(18).height(18).color(blue)
           Text('正在处理…').fontSize(13).fontColor(muted)
-        }
+        }.width('100%').justifyContent(FlexAlign.Center)
       }
       Scroll() {
         Column({ space: 12 }) {
@@ -370,6 +370,6 @@ export struct Management {
         }.width('100%').padding({ bottom: 24 })
       }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
     }.width('100%').height('100%').alignItems(HorizontalAlign.Start)
-    .padding({ left: 16, right: 16, top: 46 }).backgroundColor(bg)
+    .padding({ left: 20, right: 20, top: 46 }).backgroundColor(bg)
   }
 }

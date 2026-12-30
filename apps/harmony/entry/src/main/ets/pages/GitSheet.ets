@@ -1,3 +1,4 @@
+import { RefreshButton, CenteredLoading } from './Loading';
 import { ShellStream } from '../ShellStream';
 import { accent, bg, danger, muted, surface, surfaceAlt, text as ink } from '../Theme';
 import { t } from '../Appearance';
@@ -123,13 +124,7 @@ export struct GitSheet {
   header() {
     Row({ space: 10 }) {
       Text('Git').fontSize(20).fontWeight(FontWeight.Bold).fontColor(ink).layoutWeight(1)
-      if (this.loading || this.busy) {
-        LoadingProgress().width(20).height(20).color(accent)
-      }
-      Button({ type: ButtonType.Circle }) {
-        Image($r('app.media.ui_refresh')).width(18).height(18)
-      }.width(36).height(36).padding(0).backgroundColor(surfaceAlt)
-        .accessibilityText(t('刷新', 'Refresh')).enabled(!this.loading && !this.busy).onClick(() => this.load())
+      RefreshButton({ loading: (this.loading && this.loaded) || this.busy, disabled: this.loading, tap: () => { this.load(); } })
       Button(t('关闭', 'Close')).height(34).fontSize(14).fontColor(accent).backgroundColor(surfaceAlt)
         .onClick(() => this.close())
     }.width('100%')
@@ -268,26 +263,25 @@ export struct GitSheet {
       if (this.notice) {
         Notice({ message: this.notice, tone: 'info' })
       }
-      Scroll() {
-        Column({ space: 12 }) {
-          if (this.loading && !this.loaded) {
-            Column({ space: 10 }) {
-              LoadingProgress().width(28).height(28).color(accent)
-              Text(t('正在读取 Git 状态…', 'Loading Git status…')).fontSize(14).fontColor(muted)
-            }.width('100%').padding(24).borderRadius(18).backgroundColor(surfaceAlt)
-          } else if (this.loaded && !this.status.isRepo) {
-            Text(t('该目录不是 Git 仓库。', 'This folder is not a Git repository.'))
-              .fontSize(14).fontColor(muted).width('100%').padding(16)
-              .borderRadius(18).backgroundColor(surfaceAlt)
-          } else if (this.loaded) {
-            this.branchCard()
-            this.changesCard()
-            if (this.refs.length) {
-              this.refsCard()
+      if (this.loading && !this.loaded) {
+        CenteredLoading()
+      } else {
+        Scroll() {
+          Column({ space: 12 }) {
+            if (this.loaded && !this.status.isRepo) {
+              Text(t('该目录不是 Git 仓库。', 'This folder is not a Git repository.'))
+                .fontSize(14).fontColor(muted).width('100%').padding(16)
+                .borderRadius(18).backgroundColor(surfaceAlt)
+            } else if (this.loaded) {
+              this.branchCard()
+              this.changesCard()
+              if (this.refs.length) {
+                this.refsCard()
+              }
             }
-          }
-        }.width('100%').padding({ bottom: 24 })
-      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
-    }.width('100%').height('100%').padding({ left: 16, right: 16, top: 16 }).backgroundColor(bg)
+          }.width('100%').padding({ bottom: 24 })
+        }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+      }
+    }.width('100%').height('100%').padding({ left: 20, right: 20, top: 16 }).backgroundColor(bg)
   }
 }

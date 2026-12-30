@@ -1,3 +1,4 @@
+import { RefreshButton, CenteredLoading } from './Loading';
 import { t } from '../Appearance';
 import { ShellStream } from '../ShellStream';
 import { T3Client } from '../T3Client';
@@ -454,14 +455,7 @@ export struct Usage {
             .borderRadius(17).onClick(() => { this.view = option.id; })
         }, (option: ViewOption) => option.id)
       }.layoutWeight(1).height(40).padding(3).backgroundColor(surfaceAlt).borderRadius(20)
-      if (this.updating) {
-        LoadingProgress().width(20).height(20).color(accent)
-      }
-      Button({ type: ButtonType.Circle }) {
-        Image($r('app.media.ui_refresh')).width(19).height(19)
-      }.width(40).height(40).padding(0).backgroundColor(surfaceAlt)
-        .accessibilityText(t('刷新', 'Refresh')).enabled(!this.updating && !this.loading)
-        .onClick(() => this.refresh(true))
+      RefreshButton({ loading: this.updating, disabled: this.loading, tap: () => { this.refresh(true); } })
     }.width('100%')
   }
 
@@ -921,9 +915,7 @@ export struct Usage {
       if (this.loading && !this.data) {
         Column({ space: 10 }) {
           this.topBar()
-          Column() {
-            LoadingProgress().width(32).height(32)
-          }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
+          CenteredLoading()
         }.width('100%').layoutWeight(1)
       } else if (this.error && !this.data) {
         Column({ space: 10 }) {

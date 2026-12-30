@@ -1,3 +1,4 @@
+import { RefreshButton, CenteredLoading } from './Loading';
 import { relayToken, signInPage } from '../RelaySession';
 import { webview } from '@kit.ArkWeb';
 import { T3Client, Shell } from '../T3Client';
@@ -19,6 +20,7 @@ export struct ConnectPanel {
   @State private error: string = '';
   @State private entries: Computer[] = [];
   @State private authorized: boolean = false;
+  @State private refreshing: boolean = false;
   @State private busy: boolean = false;
   private controller: webview.WebviewController = new webview.WebviewController();
   private timer: number = -1;
@@ -48,7 +50,8 @@ export struct ConnectPanel {
     }
   }
 
-  private async list(): Promise<void> {
+  private async list(manual: boolean = false): Promise<void> {
+    this.refreshing = manual;
     const version = this.version;
     this.busy = true;
     this.error = '';
@@ -63,12 +66,16 @@ export struct ConnectPanel {
       this.error = /^(中继|读取设备|T3 Connect)/.test(reason) ? reason :
         t('无法读取电脑列表，请刷新或重新登录。', 'Cannot load computers. Refresh or sign in again.');
     } finally {
-      if (version === this.version) this.busy = false;
+      if (version === this.version) {
+        this.busy = false;
+        this.refreshing = false;
+      }
     }
   }
 
   private stop(): void {
     this.version++;
+    this.refreshing = false;
     clearTimeout(this.timer);
     this.busy = false;
     this.active = '';
@@ -172,12 +179,6 @@ export struct ConnectPanel {
                 .onClick(() => { this.relogin(); })
             }
           }.width('100%').alignItems(HorizontalAlign.Start).padding(20).backgroundColor(surfaceAlt).borderRadius(24)
-        } else if (this.busy && !this.entries.length) {
-          Column({ space: 12 }) {
-            LoadingProgress().width(28).height(28).color(accent)
-            Text(t('正在加载已关联的云环境…', 'Loading linked cloud environments.'))
-              .fontSize(14).fontColor(muted)
-          }.width('100%').padding(28).backgroundColor(surfaceAlt).borderRadius(24)
         } else if (!this.entries.length) {
           Text(t('没有其他已关联的云环境。', 'No additional linked cloud environments.'))
             .width('100%').fontSize(14).lineHeight(20).fontColor(muted).padding(20)
@@ -217,16 +218,16 @@ export struct ConnectPanel {
           label: t('返回', 'Back'), tap: () => this.close() })
         Text(this.authorized ? t('设置 T3 Connect', 'Set up T3 Connect') : 'T3 Connect')
           .fontSize(18).fontWeight(FontWeight.Medium).fontColor(ink).layoutWeight(1)
-        if (this.authorized) {
-          Button({ type: ButtonType.Circle }) {
-            Image($r('app.media.ui_refresh')).width(20).height(20)
-          }.width(42).height(42).padding(0).backgroundColor(Color.Transparent)
-            .enabled(!this.active && !this.busy).accessibilityText(t('刷新设备', 'Refresh environments'))
-            .onClick(() => { this.stop(); this.list(); })
-        } else {
-          Button(t('刷新', 'Refresh')).fontSize(14).height(36).fontColor(ink).backgroundColor(surfaceAlt)
-            .onClick(() => { this.error = ''; this.controller.loadUrl(signInPage); })
-        }
+        RefreshButton({ loading: this.refreshing, disabled: !!this.active || this.busy, tap: () => {
+          if (this.authorized) {
+            this.stop();
+            this.list(true);
+          } else {
+            this.error = '';
+            this.refreshing = true;
+            this.controller.loadUrl(signInPage);
+          }
+        } })
       }.width('100%').padding({ left: 8, right: 14, top: 8, bottom: 8 })
       if (this.error) {
         Column() {
@@ -237,6 +238,7 @@ export struct ConnectPanel {
           .width('100%').layoutWeight(1).visibility(this.authorized ? Visibility.None : Visibility.Visible)
           .javaScriptAccess(true).domStorageAccess(true)
           .onPageEnd(() => {
+            if (!this.authorized) this.refreshing = false;
             if (!this.authorized) {
               clearTimeout(this.timer);
               this.checkSession(++this.version);
@@ -249,11 +251,16 @@ export struct ConnectPanel {
           })
           .onErrorReceive((event) => {
             if (event.request.isMainFrame() && !this.authorized) {
+              this.refreshing = false;
               this.error = t('无法加载登录页，请刷新重试。', 'Unable to load sign-in. Refresh and retry.');
             }
           })
       if (this.authorized) {
-        this.devices()
+        if (this.busy && !this.refreshing) {
+          CenteredLoading()
+        } else {
+          this.devices()
+        }
       }
     }.width('100%').height('100%').backgroundColor(bg)
     .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])

@@ -186,6 +186,6 @@ export struct WorkPanel {
         }
       }, (item: Item) => JSON.stringify([item.id, item.updatedAt, item.status]))
       }.width('100%').layoutWeight(1).scrollBar(BarState.Off)
-    }.width('100%').height('100%').padding({ left: 16, right: 16, top: 18, bottom: 20 }).backgroundColor(bg)
+    }.width('100%').height('100%').padding({ left: 20, right: 20, top: 18, bottom: 20 }).backgroundColor(bg)
   }
 }
