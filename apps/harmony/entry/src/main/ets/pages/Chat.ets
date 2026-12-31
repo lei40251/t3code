@@ -1,19 +1,19 @@
 import { CenteredLoading } from './Loading';
 import { activityTitle, Item, Prompt, QueueEntry, Work } from '../Activity';
-import { Action } from '../ThreadStream';
-import { SlashCommand } from '../ChatOptions';
+import { Action, Command, ModelPatch } from '../ThreadStream';
+import { SlashCommand, usableProviders } from '../ChatOptions';
 import { QuestionCard } from './QuestionCard';
 import { WorkPanel } from './WorkPanel';
 import { preferences } from '@kit.ArkData';
-import { Model, T3Client } from '../T3Client';
+import { Model, retryDelay, T3Client } from '../T3Client';
 import { Approval, Attachment, CatalogModel, effortFor, effortName, Provider } from '../ChatOptions';
 import { pickPhotos, readPhotos } from '../Photos';
 import { ApprovalCard, ChatImage, ModelSheet } from './ChatControls';
 import { ChatState, Conversation, Message, ThreadStream } from '../ThreadStream';
-import { Markdown } from '../Markdown';
+import { Markdown, quoteMenu } from '../Markdown';
 import { Workspace } from './Workspace';
 import { Icon } from './Icon';
-import { track, accent, accentSoft, bg, bubble, danger, muted, surface, surfaceAlt, text as ink } from '../Theme';
+import { track, accent, accentSoft, bg, bubble, danger, muted, surface, surfaceAlt, text as ink, menuOptions } from '../Theme';
 import { t } from '../Appearance';
 import { extractHtml, Reader } from '../Media';
 import { webview } from '@kit.ArkWeb';
@@ -65,6 +65,14 @@ class MessageSource implements IDataSource {
 
 @Component
 export struct Chat {
+  @Prop recovery: string = '';
+  @Prop blocked: boolean = false;
+  @Prop restored: boolean = false;
+  @Require retry: () => void;
+  @State private queued: boolean = false;
+  @State private attempts: number = 0;
+  private outgoing?: Command;
+  private saving = false;
   @Prop @Watch('streamChanged') streamGeneration: number;
   @Require connection: () => ShellStream | undefined;
   @Require client: T3Client;
@@ -73,6 +81,7 @@ export struct Chat {
   @Require openChild: (id: string, title: string) => void;
   @State private work: Work = { items: [], agents: [], tasks: [], prompts: [], approvals: [] };
   @State private queue: QueueEntry[] = [];
+  @State private runtimeMode: string = '';
   @State private plan: boolean = false;
   @State private workOpen: boolean = false;
   @State private planId: string = '';
@@ -106,7 +115,9 @@ export struct Chat {
   private scroller: Scroller = new Scroller();
   private stream?: ThreadStream;
   private reconnectTimer = -1;
-  private delay = 1500;
+  private failures = 0;
+  @State private uncertain: boolean = false;
+  @State private threadRetry: string = '';
   private scrollTimer: number = -1;
   private updateTimer: number = -1;
   private latest?: ChatState;
@@ -137,9 +148,7 @@ export struct Chat {
   }
 
   aboutToAppear(): void {
-    if (this.client.catalogCache.length) {
-      this.providers = this.client.catalogCache;
-    }
+    this.providers = this.cachedModels();
     const shared = this.connection();
     const preview = shared?.isReady() ? recent.get(shared) : undefined;
     if (preview && preview.id === this.chat.id && !this.chat.projectId) {
@@ -147,7 +156,6 @@ export struct Chat {
       this.messageCount = preview.messages.length;
       this.scrollDown();
     }
-    this.connect();
     this.reader.onEnd = () => {
       this.speaking = '';
     };
@@ -160,14 +168,27 @@ export struct Chat {
       try {
         this.drafts = preferences.getPreferencesSync(context, { name: 'composer' });
         this.draft = this.drafts.getSync(this.client.draftKey(this.chat.id), '') as string;
+        const saved = this.drafts.getSync(this.client.outboxKey(this.chat.id), '') as string;
+        if (saved) {
+          const command = JSON.parse(saved) as Command;
+          if (command.type === 'message.dispatch' && command.threadId === this.chat.id &&
+            command.messageId && command.commandId) {
+            this.outgoing = command;
+            this.queued = true;
+            this.draft = command.text ?? '';
+            this.attempts = 1;
+          }
+        }
       } catch {
         this.error = '草稿暂不可用';
       }
     }
+    this.connect();
     this.takeShare();
   }
 
   private takeShare(): void {
+    if (this.queued || this.pending) return;
     const text = AppStorage.get<string>('shareText') ?? '';
     const imagesJson = AppStorage.get<string>('shareImagesJson') ?? '';
     if (!text && !imagesJson) {
@@ -276,7 +297,7 @@ export struct Chat {
   }
 
   private streamChanged(): void {
-    if (!this.chat.projectId && this.stream && this.connection() !== this.shared) {
+    if (this.stream && this.connection() !== this.shared) {
       this.gitOpen = false;
       this.workspaceOpen = false;
       this.connect();
@@ -309,7 +330,8 @@ export struct Chat {
   }
 
   private update(state: ChatState): void {
-    this.delay = 1500;
+    this.failures = 0;
+    this.threadRetry = '';
     this.latest = state;
     if (this.updateTimer !== -1) {
       return;
@@ -333,11 +355,13 @@ export struct Chat {
     this.work = next.work;
     this.queue = next.queue;
     this.plan = next.plan;
+    this.runtimeMode = next.runtimeMode;
     this.approvals = next.work.approvals;
     if (!this.connected && !this.chat.readOnly) {
       this.loadModels();
     }
     this.connected = true;
+    this.resumeMessage();
     if (this.follow) {
       this.scrollDown();
     }
@@ -348,6 +372,9 @@ export struct Chat {
     clearTimeout(this.updateTimer);
     this.updateTimer = -1;
     this.stream?.close();
+    this.pending = false;
+    this.uploadPercent = -1;
+    if (this.failures) this.threadRetry = t('正在重新同步会话…', 'Resyncing conversation…');
     this.error = '';
     this.failed = false;
     this.connected = false;
@@ -357,16 +384,11 @@ export struct Chat {
       receipt: (action: string, success: boolean) => {
         this.pending = false;
         this.uploadPercent = -1;
+        if (action === 'message.dispatch') this.finishMessage(success);
         if (!success) {
-          this.error = '操作未被接受，请检查权限或刷新会话状态。';
-        } else if (action === 'message.dispatch') {
-          this.planId = '';
-          this.fresh = false;
-          this.draft = '';
-          this.saveDraft();
-          this.photos = [];
-          this.follow = true;
-          this.scrollDown();
+          this.error = action === 'message.dispatch' ?
+            t('服务器拒绝了消息，已保留草稿。请检查权限或任务状态。', 'Message rejected. Draft kept. Check permissions or run status.') :
+            t('操作未被接受，请检查权限或刷新会话状态。', 'Request rejected. Check permissions or refresh.');
         }
       },
       disconnected: (reason: string) => {
@@ -376,32 +398,45 @@ export struct Chat {
         this.updateTimer = -1;
         this.connected = false;
         this.failed = true;
-        if ((!this.shared || this.shared.isReady()) && !this.pending && !this.chat.projectId && /连接已断开|连接失败|无法连接会话|加载会话超时/.test(reason)) {
-          this.reconnectTimer = setTimeout(() => this.connect(), this.delay);
-          this.delay = Math.min(this.delay * 2, 30000);
+        if ((!this.shared || this.shared.isReady()) && /连接已断开|连接失败|无法连接会话|加载会话超时|操作结果未知|会话订阅已结束|连接不可用/.test(reason)) {
+          const wait = retryDelay(this.failures++, true);
+          this.threadRetry = t('会话同步中断，约 ', 'Sync interrupted. Retrying in ~') + Math.ceil(wait / 1000) + t(' 秒后重试', 's');
+          this.reconnectTimer = setTimeout(() => this.connect(), wait);
+        } else {
+          this.threadRetry = '';
         }
+        if (this.pending && !this.queued && this.uploadPercent < 0) this.uncertain = true;
         this.pending = false;
         this.uploadPercent = -1;
-        this.error = reason;
+        this.error = this.threadRetry || (this.shared && !this.shared.isReady()) ? '' : reason;
       }
     }, this.shared);
     this.stream.open(this.client);
   }
 
-  private async loadModels(): Promise<void> {
+  private cachedModels(): Provider[] {
+    const config = this.client.catalogConfig;
+    return config ? usableProviders(config, this.chat.worktreePath || this.chat.root,
+      this.chat.catalogProjectId ?? this.chat.projectId) : [];
+  }
+
+  private async loadModels(refresh: boolean = false): Promise<void> {
     const stream = this.stream;
     if (!stream) {
       return;
     }
-    const cached = this.client.catalogCache;
-    if (cached.length && Date.now() - this.client.catalogAt < 300000) {
+    const cached = this.cachedModels();
+    if (!refresh && cached.length && Date.now() - this.client.catalogAt < 300000) {
       this.providers = cached;
       this.loadingModels = false;
       return;
     }
-    this.loadingModels = !this.providers.length;
+    if (!this.providers.length && cached.length) {
+      this.providers = cached;
+    }
+    this.loadingModels = true;
     try {
-      const providers = await stream.catalog();
+      const providers = await stream.catalog(refresh);
       if (this.stream === stream) {
         this.providers = providers;
       }
@@ -418,7 +453,8 @@ export struct Chat {
 
   private modelLabel(): string {
     const provider = this.providers.find((p: Provider) => p.instanceId === this.model.instanceId);
-    const entry = provider?.models.find((m: CatalogModel) => m.slug === this.model.model);
+    const entry = provider?.models.find((m: CatalogModel) => m.slug === this.model.model) ??
+      provider?.models.find((m: CatalogModel) => m.aliases?.includes(this.model.model));
     return entry?.name || this.model.model || t('模型', 'Model');
   }
 
@@ -474,7 +510,7 @@ export struct Chat {
   }
 
   private shortcut(cmd: string): void {
-    if (this.pending || !this.connected || this.chat.readOnly || !this.stream) {
+    if (this.queued || this.pending || !this.connected || this.chat.readOnly || !this.stream) {
       return;
     }
     if (['/plan', '/default', '/fork', '/clear'].includes(cmd) && this.activeRun) {
@@ -499,7 +535,7 @@ export struct Chat {
 
   private implement(item: Item): void {
     this.workOpen = false;
-    if (this.draft || this.photos.length) {
+    if (this.queued || this.pending || this.draft || this.photos.length) {
       this.error = '请先处理输入框中的草稿。';
       return;
     }
@@ -511,8 +547,52 @@ export struct Chat {
     }
   }
 
+  private finishMessage(accepted: boolean): void {
+    this.outgoing = undefined;
+    this.queued = false;
+    this.attempts = 0;
+    if (accepted) {
+      this.planId = '';
+      this.fresh = false;
+      this.draft = '';
+      this.photos = [];
+      this.follow = true;
+      this.scrollDown();
+    }
+    try {
+      this.drafts?.deleteSync(this.client.outboxKey(this.chat.id));
+      this.saveDraft();
+    } catch {
+      this.error = t('本地发送状态保存失败', 'Could not update local delivery status');
+    }
+  }
+
+  private resumeMessage(): void {
+    const command = this.outgoing;
+    if (!command || this.saving || !this.connected || !this.stream || this.pending || this.chat.readOnly) return;
+    if (this.stream.hasMessage(command.messageId ?? '')) {
+      this.finishMessage(true);
+      return;
+    }
+    if (this.attempts >= 3) return;
+    if (command.dispatchMode?.type === 'steer_active' && command.dispatchMode.targetRunId !== this.activeRun) {
+      this.finishMessage(false);
+      this.error = t('原任务已结束，请核对消息后再发送。', 'Run ended. Check the conversation before resending.');
+      return;
+    }
+    this.pending = true;
+    this.attempts++;
+    try {
+      this.stream.dispatchMessage(command);
+    } catch {
+      this.pending = false;
+      this.attempts = 3;
+    }
+  }
+
   private async submit(mode: string = 'start_immediately'): Promise<void> {
-    if (!this.connected || this.pending || this.chat.readOnly || !this.stream) {
+    if (this.queued || this.pending || this.chat.readOnly || !this.stream ||
+      (!this.connected && (mode !== 'start_immediately' || this.photos.length || this.blocked || this.chat.projectId))) {
       return;
     }
     this.error = '';
@@ -524,16 +604,32 @@ export struct Chat {
       this.pending = true;
       try {
         const target = this.activeRun;
+        this.uploadPercent = this.photos.length ? 0 : -1;
         const uploads = await readPhotos(this.photos);
-        if (stream === this.stream && this.connected && target === this.activeRun) {
-          this.uploadPercent = uploads.length ? 0 : -1;
-          await stream.send(this.draft.trim(), uploads, mode, target, this.planId, this.fresh,
+        if (stream === this.stream && target === this.activeRun && (!uploads.length || this.connected)) {
+          const command = await stream.prepareMessage(this.draft.trim(), uploads, mode, target, this.planId, this.fresh,
             (ratio: number) => {
               const percent = Math.round(ratio * 100);
               if (stream === this.stream && percent !== this.uploadPercent) {
                 this.uploadPercent = percent;
               }
             });
+          if (stream !== this.stream) return;
+          this.uploadPercent = -1;
+          this.queued = true;
+          this.outgoing = command;
+          this.saving = true;
+          try {
+            if (!this.drafts) throw new Error('storage');
+            this.drafts.putSync(this.client.outboxKey(this.chat.id), JSON.stringify(command));
+            await this.drafts.flush();
+          } catch {
+            this.error = t('待发消息仅保存在内存中，请勿退出会话。', 'Message held in memory only. Keep this thread open.');
+          } finally {
+            this.saving = false;
+          }
+          this.pending = false;
+          this.resumeMessage();
         } else if (stream === this.stream) {
           this.pending = false;
         }
@@ -570,6 +666,18 @@ export struct Chat {
     return this.status === 'queued' ? t('排队中', 'Queued') : this.model.instanceId || t('已连接', 'Connected');
   }
 
+  private quote(text: string): void {
+    if (this.chat.readOnly || this.queued || this.pending || this.listening || !text.trim()) return;
+    const excerpt = text.trim().split(/\r?\n/).map((line: string) => '> ' + line).join('\n');
+    this.draft = (this.draft ? this.draft + '\n\n' : '') + excerpt + '\n\n';
+    this.saveDraft();
+    try {
+      this.getUIContext().getFocusController().requestFocus('chatComposer');
+    } catch {
+      // The draft is saved even if the keyboard cannot be opened.
+    }
+  }
+
   @Builder
   bubble(message: Message) {
     Column({ space: 6 }) {
@@ -584,7 +692,7 @@ export struct Chat {
         }
       }, (file: Attachment) => file.id)
       if (message.role === 'assistant' && !message.streaming && message.text) {
-        Markdown({ source: message.text })
+        Markdown({ source: message.text, quote: this.chat.readOnly ? undefined : (value: string) => this.quote(value) })
         Row({ space: 8 }) {
           Button({ type: ButtonType.Circle }) {
             Image(this.speaking === message.id ? $r('app.media.ui_speaker_on') : $r('app.media.ui_speaker')).width(16).height(16)
@@ -595,6 +703,14 @@ export struct Chat {
             Image($r('app.media.ui_copy')).width(16).height(16)
           }.width(28).height(28).padding(0).backgroundColor(surfaceAlt)
             .accessibilityText(t('复制', 'Copy')).onClick(() => this.copy(message.text))
+          if (!this.chat.readOnly) {
+            Button({ type: ButtonType.Circle }) {
+              Image($r('app.media.ui_quote')).width(18).height(18)
+            }.width(32).height(32).padding(0).backgroundColor(surfaceAlt)
+              .accessibilityText(t('引用到输入框', 'Quote in draft'))
+              .enabled(!this.queued && !this.pending && !this.listening)
+              .onClick(() => this.quote(message.text))
+          }
           if (extractHtml(message.text)) {
             Button({ type: ButtonType.Circle }) {
               Image($r('app.media.ui_code')).width(16).height(16)
@@ -605,6 +721,8 @@ export struct Chat {
       } else if (message.text || !message.attachments?.length) {
         Text(message.text || (message.streaming ? '…' : '（非文本消息）')).fontSize(16).fontColor(ink)
           .lineHeight(24).copyOption(CopyOptions.LocalDevice)
+          .editMenuOptions(quoteMenu(() => message.text, this.chat.readOnly || message.streaming ?
+            undefined : (value: string) => this.quote(value)))
       }
     }.padding(message.role === 'user' ? 13 : { left: 4, right: 4, top: 2, bottom: 2 }).borderRadius(20).alignItems(HorizontalAlign.Start)
     .backgroundColor(message.role === 'user' ? bubble : Color.Transparent)
@@ -613,13 +731,26 @@ export struct Chat {
 
   @Builder
   modelSheet() {
-    ModelSheet({ providers: this.providers, selection: this.model,
+    ModelSheet({ providers: this.providers, selection: this.model, loading: this.loadingModels,
+      runtimeMode: this.runtimeMode, ceiling: this.client.catalogConfig?.managedPolicy?.limits?.maxRuntimeMode ?? '',
+      setRuntime: (mode: string) => {
+        this.sheet = false;
+        if (!this.activeRun && !this.queued) this.act({ type: 'thread.runtime-mode.set', runtimeMode: mode });
+      },
+      canFavorite: this.client.hasScope('settings:write'),
+      updateModels: async (patch: ModelPatch) => {
+        const stream = this.stream;
+        if (!stream || !this.connected) throw new Error('offline');
+        await stream.updateModels(patch);
+        const updated = await stream.catalog(true);
+        if (this.stream === stream) this.providers = updated;
+      },
       choose: (model: Model) => this.select(model) })
   }
 
   private effortLabel(): string {
     const descriptor = effortFor(this.providers, this.model);
-    return descriptor ? t('推理 · ', 'Reasoning · ') + effortName(this.model, descriptor) : '';
+    return descriptor ? effortName(this.model, descriptor) : '';
   }
 
   @Builder
@@ -643,10 +774,28 @@ export struct Chat {
             Stack({ alignContent: Alignment.TopEnd }) {
               Image(uri).width(56).height(56).borderRadius(12).objectFit(ImageFit.Cover)
               Button('×').width(23).height(23).fontSize(17).padding(0).backgroundColor('#B0000000')
-                .enabled(!this.pending).onClick(() => { this.photos = this.photos.filter((s: string) => s !== uri); })
+                .enabled(!this.queued && !this.pending).onClick(() => { this.photos = this.photos.filter((s: string) => s !== uri); })
             }
           }, (uri: string) => uri)
         }.width('100%')
+      }
+      if (this.queued) {
+        Notice({ message: this.pending ? t('正在等待服务器确认…', 'Waiting for confirmation…') :
+          this.attempts >= 3 ? t('未收到回执，已暂停自动重试。', 'Unconfirmed. Automatic retries paused.') :
+          this.attempts ? t('等待重连核对消息，确认未送达后补发。', 'Will check delivery before retrying.') :
+          t('消息待发，连接恢复后自动发送。', 'Queued until reconnect.'),
+          tone: this.pending ? 'info' : 'warning',
+          actionLabel: this.pending ? '' : t('停止重试', 'Stop retrying'),
+          onAction: () => {
+            if (!this.pending && !this.saving) {
+              const uncertain = this.attempts > 0;
+              this.finishMessage(false);
+              if (uncertain) this.error = t('消息可能已送达，请核对后再发送。', 'Check delivery before sending again.');
+            }
+          } })
+        if (!this.pending && this.connected && this.attempts >= 3) {
+          Button(t('重试发送', 'Retry send')).onClick(() => { this.attempts = 0; this.resumeMessage(); })
+        }
       }
       if (this.uploadPercent >= 0) {
         Column({ space: 4 }) {
@@ -657,7 +806,7 @@ export struct Chat {
             .width('100%').height(4).color(accent).backgroundColor(track)
         }.width('100%')
       }
-      if (this.commands().length) {
+      if (!this.queued && this.commands().length) {
         Scroll() {
           Row({ space: 6 }) {
             ForEach(this.commands(), (cmd: string) => {
@@ -667,14 +816,14 @@ export struct Chat {
           }
         }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%').align(Alignment.Start)
       }
-      if (this.fresh || this.planId) {
+      if (!this.queued && (this.fresh || this.planId)) {
         Button(this.fresh ? t('下次发送使用新上下文 ×', 'Next message uses new context ×') :
           t('引用计划 ×', 'Referencing plan ×')).height(28).fontSize(13)
           .onClick(() => { this.fresh = false; this.planId = ''; })
       }
       TextArea({ text: this.draft, placeholder: t('输入消息，键入 / 查看指令', 'Message, type / for commands') }).width('100%').fontColor(ink)
-        .constraintSize({ minHeight: 42, maxHeight: 118 }).backgroundColor(surface)
-        .enabled(!this.pending).onChange((text: string) => {
+        .id('chatComposer').constraintSize({ minHeight: 42, maxHeight: 118 }).backgroundColor(surface)
+        .enabled(!this.queued && !this.pending).onChange((text: string) => {
           this.draft = text;
           clearTimeout(this.draftTimer);
           this.draftTimer = setTimeout(() => this.saveDraft(), 400);
@@ -685,33 +834,31 @@ export struct Chat {
           Button(t('排队发送', 'Queue')).height(34).layoutWeight(1).onClick(() => this.submit('queue_after_active'))
           Button(t('立即追加', 'Steer now')).height(34).layoutWeight(1).fontColor(accent).backgroundColor(accentSoft)
             .onClick(() => this.submit('steer_active'))
-        }.width('100%').enabled(this.connected && !this.pending && !this.fresh && !this.planId)
+        }.width('100%').enabled(this.connected && !this.queued && !this.pending && !this.fresh && !this.planId)
       }
       Row({ space: 6 }) {
         Button({ type: ButtonType.Circle }) {
           Image($r('app.media.ui_plus')).width(21).height(21)
         }.width(36).height(36).padding(0).backgroundColor(surfaceAlt)
-          .accessibilityText(t('添加图片', 'Add image')).enabled(!this.pending && this.photos.length < 4)
+          .accessibilityText(t('添加图片', 'Add image')).enabled(!this.queued && !this.pending && this.photos.length < 4)
           .onClick(() => this.choosePhotos())
         Button({ type: ButtonType.Circle }) {
           Image(this.listening ? $r('app.media.ui_mic_on') : $r('app.media.ui_mic')).width(20).height(20)
         }.width(36).height(36).padding(0)
           .backgroundColor(this.listening ? accent : surfaceAlt)
           .accessibilityText(this.listening ? t('停止语音输入', 'Stop voice input') : t('语音输入', 'Voice input'))
-          .enabled(this.connected && !this.pending && !this.chat.readOnly)
+          .enabled(this.connected && !this.queued && !this.pending && !this.chat.readOnly)
           .onClick(() => { this.toggleVoice(); })
         Button(this.loadingModels && !this.providers.length ? t('加载中', 'Loading') : this.modelLabel() + ' ﹀')
           .layoutWeight(1).height(36).padding({ left: 4, right: 4 }).fontSize(12).fontWeight(FontWeight.Medium).fontColor(ink)
           .backgroundColor(Color.Transparent).enabled(this.connected && !this.pending && !this.activeRun && !this.loadingModels)
           .onClick(() => {
-            if (!this.providers.length) {
-              this.loadModels();
-            } else {
-              this.sheet = true;
-            }
+            this.sheet = true;
+            this.loadModels(true);
           })
         if (this.effortLabel()) {
-          Button(this.effortLabel()).height(36).fontSize(12).padding({ left: 7, right: 7 })
+          Button(this.effortLabel()).accessibilityText(t('推理强度', 'Reasoning effort') + ' ' + this.effortLabel())
+            .constraintSize({ maxWidth: '27%' }).height(36).fontSize(12).padding({ left: 7, right: 7 })
             .fontColor(muted).backgroundColor(Color.Transparent).enabled(this.connected && !this.pending && !this.activeRun)
             .onClick(() => { this.sheet = true; })
         }
@@ -724,7 +871,10 @@ export struct Chat {
         }.width(38).height(38).padding(0)
           .accessibilityText(this.activeRun ? t('停止生成', 'Stop generating') : t('发送消息', 'Send message'))
           .backgroundColor(ink)
-          .enabled(this.connected && !this.pending && (!!this.activeRun || !!this.draft.trim() || !!this.photos.length))
+          .enabled(!this.queued && !this.pending && (this.connected ?
+            (!!this.activeRun || !!this.draft.trim() || !!this.photos.length) :
+            (!this.blocked && !this.activeRun && !this.chat.projectId && !this.photos.length &&
+              !!this.draft.trim() && !this.commands().includes(this.draft))))
           .onClick(() => {
             if (this.activeRun) {
               this.submit('stop');
@@ -737,7 +887,7 @@ export struct Chat {
       }.width('100%')
     }.width('100%').padding(9).borderRadius(26).backgroundColor(surface).border({ color: track, width: 0.7 })
     .shadow({ radius: 14, color: '#10000000', offsetY: 3 })
-    .bindSheet($$this.sheet, this.modelSheet(), { height: SheetSize.MEDIUM, showClose: true })
+    .bindSheet($$this.sheet, this.modelSheet(), { height: '85%', showClose: true })
   }
 
   @Builder
@@ -779,6 +929,18 @@ export struct Chat {
     }
   }
 
+  @Builder
+  threadMenu() {
+    Menu() {
+      MenuItem({ content: t('任务与活动', 'Tasks and activity') }).onClick(() => { this.workOpen = true; })
+      if (!this.chat.readOnly) {
+        MenuItem({ content: this.plan ? t('退出计划模式', 'Exit plan mode') : t('进入计划模式', 'Enter plan mode') })
+          .enabled(!this.activeRun && !this.queued && !this.pending && !this.planId)
+          .onClick(() => this.act({ type: 'thread.interaction-mode.set', interactionMode: this.plan ? 'default' : 'plan' }))
+      }
+    }
+  }
+
   build() {
     Column({ space: 12 }) {
       Row({ space: 12 }) {
@@ -788,7 +950,7 @@ export struct Chat {
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(this.subtitle() + (this.work.context ? ' · ' + this.work.context : '')).fontColor(muted).fontSize(13).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        if (this.failed) {
+        if (this.failed && (!this.recovery || this.restored)) {
           Button(t('重连', 'Reconnect')).backgroundColor(accent).fontColor(Color.White).onClick(() => this.connect())
         } else if (this.connected) {
           Button({ type: ButtonType.Circle }) {
@@ -804,30 +966,51 @@ export struct Chat {
             .enabled(!!this.stream?.cwd())
             .bindSheet($$this.workspaceOpen, this.workspaceSheet(), { height: '94%', showClose: true })
         }
+        if (this.connected) {
+          Button({ type: ButtonType.Circle }) {
+            Image($r('app.media.ui_more')).width(21).height(21)
+          }.width(40).height(40).padding(0).backgroundColor(Color.Transparent)
+            .accessibilityText(t('更多操作', 'More actions')).bindMenu(this.threadMenu(), menuOptions)
+            .bindSheet($$this.workOpen, this.activitySheet(), { height: '90%', showClose: true })
+        }
       }.width('100%')
       Column({ space: 12 }) {
-        if (this.error) {
+        if (this.recovery) {
+          Notice({ message: this.recovery, tone: this.restored ? 'info' : this.blocked ? 'danger' : 'warning',
+            actionLabel: this.restored ? '' : this.blocked ? t('重新授权', 'Authorize') : t('立即重试', 'Retry now'),
+            onAction: () => this.retry() })
+        }
+        if (this.threadRetry && (!this.recovery || this.restored)) {
+          Notice({ message: this.threadRetry, tone: 'warning' })
+        }
+        if (this.uncertain && this.connected) {
+          Notice({ message: t('上次操作未收到回执，请先核对结果。', 'Last action unconfirmed. Check its result before retrying.'),
+            tone: 'warning', actionLabel: t('知道了', 'Dismiss'), onAction: () => { this.uncertain = false; } })
+        }
+        if (this.error && (!this.recovery || !this.failed)) {
           Notice({ message: this.error, tone: 'danger' })
         }
-        if (this.connected) {
+        if (this.connected && (this.plan || this.activeRun || this.queue.length || this.work.tasks.length || this.work.agents.length)) {
           Row({ space: 8 }) {
-            Button(this.work.tasks.length || this.work.agents.length || this.queue.length ?
-              t('任务 ', 'Tasks ') + (this.work.tasks.length + this.work.agents.length) + t(' · 队列 ', ' · Queue ') + this.queue.length :
-              t('活动', 'Activity'))
-              .fontSize(13).height(32).fontColor(muted).backgroundColor(surfaceAlt)
-              .onClick(() => { this.workOpen = true; })
-              .bindSheet($$this.workOpen, this.activitySheet(), { height: '90%', showClose: true })
-            if (this.work.items.length) {
+            if (this.plan) {
+              Text(t('计划模式', 'Plan mode')).fontSize(13).fontColor(accent).backgroundColor(accentSoft)
+                .padding({ left: 10, right: 10, top: 6, bottom: 6 }).borderRadius(16)
+            }
+            if (this.activeRun && this.work.items.length) {
               Text(activityTitle(this.work.items[0])).fontSize(13).fontColor(muted).maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1).onClick(() => { this.workOpen = true; })
             } else {
               Blank()
             }
-            if (!this.chat.readOnly) {
-              Button(this.plan ? t('计划中', 'Planning') : t('计划', 'Plan')).height(32).fontSize(13).padding({ left: 12, right: 12 })
-                .fontColor(this.plan ? Color.White : accent).backgroundColor(this.plan ? accent : surfaceAlt)
-                .enabled(!this.activeRun && !this.pending && !this.planId)
-                .onClick(() => this.act({ type: 'thread.interaction-mode.set', interactionMode: this.plan ? 'default' : 'plan' }))
+            if (this.work.tasks.length || this.work.agents.length || this.activeRun) {
+              Button(this.work.tasks.length || this.work.agents.length ?
+                t('后台任务 ', 'Background ') + (this.work.tasks.length + this.work.agents.length) : t('任务详情', 'Details'))
+                .fontSize(13).height(32).fontColor(ink).backgroundColor(surfaceAlt)
+                .onClick(() => { this.workOpen = true; })
+            }
+            if (this.queue.length) {
+              Button(t('队列 ', 'Queue ') + this.queue.length).height(32).fontSize(13).fontColor(accent)
+                .backgroundColor(accentSoft).onClick(() => { this.workOpen = true; })
             }
           }.width('100%')
         }

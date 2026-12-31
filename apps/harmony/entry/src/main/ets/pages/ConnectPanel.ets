@@ -1,5 +1,5 @@
 import { RefreshButton, CenteredLoading } from './Loading';
-import { relayToken, signInPage } from '../RelaySession';
+import { clearRelayCookies, currentAccount, relayToken, restoreRelayCookies, saveRelayCookies, signInPage } from '../RelaySession';
 import { webview } from '@kit.ArkWeb';
 import { T3Client, Shell } from '../T3Client';
 import { Computer, computers, bootstrap } from '../Connect';
@@ -22,9 +22,16 @@ export struct ConnectPanel {
   @State private authorized: boolean = false;
   @State private refreshing: boolean = false;
   @State private busy: boolean = false;
+  @State private url: string = '';
   private controller: webview.WebviewController = new webview.WebviewController();
   private timer: number = -1;
   private version: number = 0;
+
+  aboutToAppear(): void {
+    restoreRelayCookies().finally(() => {
+      if (!this.url) this.url = signInPage;
+    });
+  }
 
   aboutToDisappear(): void {
     this.stop();
@@ -83,15 +90,25 @@ export struct ConnectPanel {
     this.status = '';
   }
 
-  private relogin(): void {
+  private async relogin(): Promise<void> {
     this.stop();
+    this.busy = true;
+    try {
+      const result = await this.controller.runJavaScript(
+        "(() => { if (location.origin !== 'https://accounts.t3.codes' || !window.Clerk?.loaded) return false; " +
+        "window.Clerk.signOut({ redirectUrl: " + JSON.stringify(signInPage) + " }); return true; })()");
+      if (result !== 'true') throw new Error('unavailable');
+    } catch {
+      this.busy = false;
+      this.error = t('无法退出账号，请刷新后重试。', 'Cannot sign out. Refresh and try again.');
+      return;
+    }
     this.error = '';
     this.entries = [];
     this.busy = false;
     this.authorized = false;
-    this.controller.loadUrl(signInPage);
-    const version = ++this.version;
-    this.timer = setTimeout(() => this.checkSession(version), 1000);
+    this.version++;
+    await clearRelayCookies();
   }
 
   private async connect(item: Computer, attempt: number = 0): Promise<void> {
@@ -102,7 +119,8 @@ export struct ConnectPanel {
     }
     const version = this.version;
     try {
-      const token = await relayToken(this.controller);
+      const accountId = await currentAccount(this.controller);
+      const token = await relayToken(this.controller, accountId);
       if (version !== this.version) return;
       const pairing = await bootstrap(token, item);
       if (version !== this.version) return;
@@ -114,6 +132,10 @@ export struct ConnectPanel {
       }
       const p = this.permissions;
       await client.pair(pairing.credential, p[0], p[1], p[2], p[3], p[4], true, p[5], p[6]);
+      if (version !== this.version) return;
+      client.accountId = accountId;
+      client.cloudGrant = async () => bootstrap(await relayToken(this.controller, accountId), item);
+      await saveRelayCookies();
       if (version !== this.version) return;
       this.status = t('正在载入会话…', 'Loading threads…');
       const snapshot = await client.snapshot();
@@ -218,6 +240,10 @@ export struct ConnectPanel {
           label: t('返回', 'Back'), tap: () => this.close() })
         Text(this.authorized ? t('设置 T3 Connect', 'Set up T3 Connect') : 'T3 Connect')
           .fontSize(18).fontWeight(FontWeight.Medium).fontColor(ink).layoutWeight(1)
+        if (this.authorized) {
+          Button(t('退出账号', 'Sign out')).height(36).fontSize(14).fontColor(ink)
+            .backgroundColor(surfaceAlt).enabled(!this.busy && !this.active).onClick(() => this.relogin())
+        }
         RefreshButton({ loading: this.refreshing, disabled: !!this.active || this.busy, tap: () => {
           if (this.authorized) {
             this.stop();
@@ -225,7 +251,7 @@ export struct ConnectPanel {
           } else {
             this.error = '';
             this.refreshing = true;
-            this.controller.loadUrl(signInPage);
+            this.controller.loadUrl(this.url || signInPage);
           }
         } })
       }.width('100%').padding({ left: 8, right: 14, top: 8, bottom: 8 })
@@ -234,7 +260,8 @@ export struct ConnectPanel {
           Notice({ message: this.error, tone: 'danger' })
         }.padding({ left: 16, right: 16, bottom: 8 })
       }
-      Web({ src: signInPage, controller: this.controller, incognitoMode: true })
+      if (this.url) {
+        Web({ src: this.url, controller: this.controller, incognitoMode: false })
           .width('100%').layoutWeight(1).visibility(this.authorized ? Visibility.None : Visibility.Visible)
           .javaScriptAccess(true).domStorageAccess(true)
           .onPageEnd(() => {
@@ -255,6 +282,7 @@ export struct ConnectPanel {
               this.error = t('无法加载登录页，请刷新重试。', 'Unable to load sign-in. Refresh and retry.');
             }
           })
+      }
       if (this.authorized) {
         if (this.busy && !this.refreshing) {
           CenteredLoading()

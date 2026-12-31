@@ -13,13 +13,14 @@ export interface ToolAction {
   run: (first: string, second: string) => Promise<ToolRow | undefined>;
 }
 export interface ToolRow {
+  kind?: 'addMcp' | 'emptyMcp';
   title: string;
   detail: string;
   actions: ToolAction[];
   path?: string;
 }
 export function loadTools(stream: ShellStream, client: T3Client, tab: number, cwd: string,
-  root: string, english: boolean): Promise<ToolRow[]>;
+  root: string, english: boolean, mcpProject?: string): Promise<ToolRow[]>;
 export interface FeedRef {
   tab: string;
   projectId: string;
@@ -71,14 +72,28 @@ export interface ScheduledRow {
   nextRunAt: string;
   lastRunAt: string;
   lastRunStatus: string;
+  lastRunError: string;
+  model: string;
   projectId: string;
   threadId: string;
 }
-export function loadScheduled(stream: ShellStream): Promise<ScheduledRow[]>;
+export interface ScheduledList {
+  timeZone: string;
+  tasks: ScheduledRow[];
+}
+export interface Schedule {
+  type: string;
+  runAt?: string;
+  everyMs?: number;
+  weekdays?: number[];
+  timeOfDay?: string;
+}
+export function loadScheduled(stream: ShellStream, english: boolean): Promise<ScheduledList>;
 export function scheduledAction(stream: ShellStream, action: string, id: string, enabled?: boolean): Promise<void>;
 export function createScheduled(stream: ShellStream, projectId: string, title: string, prompt: string,
-  minutes: number, model: object): Promise<void>;
+  schedule: Schedule, model: object, threadMode: string, runtimeMode: string): Promise<void>;
 export interface WorkflowRow {
+  retired: boolean;
   runId: string;
   workflow: string;
   title: string;
@@ -86,8 +101,30 @@ export interface WorkflowRow {
   detail: string;
   startedAt: string;
   endedAt: string;
-  questions: string[];
+  questions: WorkflowQuestion[];
 }
+export interface WorkflowQuestion {
+  name: string;
+  title: string;
+  body: string;
+  choices: WorkflowChoice[];
+}
+export interface WorkflowChoice {
+  value: string;
+  description: string;
+  requireReason: boolean;
+}
+export interface WorkflowStep {
+  name: string;
+  status: string;
+  detail: string;
+}
+export interface WorkflowDetail {
+  steps: WorkflowStep[];
+  result: string;
+}
+export function workflowDetail(stream: ShellStream, runId: string): Promise<WorkflowDetail>;
+export function answerWorkflow(stream: ShellStream, runId: string, name: string, choice: string, reason: string): Promise<void>;
 export function loadWorkflows(stream: ShellStream): Promise<WorkflowRow[]>;
 export function workflowAction(stream: ShellStream, action: string, runId: string): Promise<void>;
 export function lineRef(lines: string[], index: number): string;

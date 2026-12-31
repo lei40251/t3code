@@ -18,6 +18,23 @@ interface Block {
   rows?: string[][];
 }
 
+export function quoteMenu(content: () => string, quote?: (value: string) => void): EditMenuOptions {
+  const id = TextMenuItemId.of('t3-quote');
+  return {
+    onCreateMenu: (items: TextMenuItem[]): TextMenuItem[] => {
+      if (quote) items.unshift({ id, content: t('引用', 'Quote') });
+      return items;
+    },
+    onMenuItemClick: (item: TextMenuItem, range: TextRange): boolean => {
+      if (!item.id.equals(id) || !quote) return false;
+      const start = range.start ?? -1;
+      const end = range.end ?? -1;
+      if (start >= 0 && end > start) quote(content().slice(start, end));
+      return true;
+    }
+  };
+}
+
 function cells(line: string): string[] {
   return line.trim().replace(/^\||\|$/g, '').split('|')
     .map((cell: string) => cell.trim().replace(/\x60([^\x60]+)\x60/g, '$1').replace(/\*\*([^*]+)\*\*/g, '$1'));
@@ -119,6 +136,7 @@ function parseBlocks(source: string): Block[] {
 @Component
 export struct Markdown {
   @Require @Prop source: string;
+  quote?: (value: string) => void;
   @State private browserOpen: boolean = false;
   @State private browserUrl: string = '';
   private browser: webview.WebviewController = new webview.WebviewController();
@@ -185,6 +203,7 @@ export struct Markdown {
               Text(row[col] ?? '').width(112).padding(8).fontSize(14).fontColor(text)
                 .fontWeight(rowIndex === 0 ? FontWeight.Bold : FontWeight.Normal)
                 .copyOption(CopyOptions.LocalDevice)
+                .editMenuOptions(quoteMenu(() => row[col] ?? '', this.quote))
             }, (_cell: string, col: number) => String(col))
           }.backgroundColor(rowIndex === 0 ? tableHead : tableRow)
         }, (_row: string[], i: number) => String(i))
@@ -212,6 +231,7 @@ export struct Markdown {
               }, (_piece: Piece, i: number) => String(i))
             }.fontSize(block.kind === 'title' ? 20 : block.kind === 'code' ? 14 : 16)
             .lineHeight(block.kind === 'title' ? 29 : 24).width('100%').copyOption(CopyOptions.LocalDevice)
+            .editMenuOptions(quoteMenu(() => block.pieces.map((piece: Piece) => piece.text).join(''), this.quote))
           }.alignItems(HorizontalAlign.Start).width('100%').borderRadius(10)
           .padding(block.kind === 'code' || block.kind === 'quote' ? 12 : 0)
           .backgroundColor(block.kind === 'code' ? codeBg : block.kind === 'quote' ? quoteBg : Color.Transparent)

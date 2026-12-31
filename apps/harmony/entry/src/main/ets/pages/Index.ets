@@ -8,11 +8,13 @@ import { Admin } from './Admin';
 import { Automation } from './Automation';
 import { Management } from './Management';
 import { Match } from '../ShellStream';
-import { Group } from '../T3Client';
+import { Group, retryDelay } from '../T3Client';
 import { connection } from '@kit.NetworkKit';
 import { ConnectPanel } from './ConnectPanel';
-import { Computer } from '../Connect';
-import { Host, catalog, session, remember, forget, saveHosts } from '../Connections';
+import { Computer, bootstrap } from '../Connect';
+import { restoredToken, signInPage, restoreRelayCookies, saveRelayCookies } from '../RelaySession';
+import { webview } from '@kit.ArkWeb';
+import { Session, store, Host, catalog, session, remember, forget, saveHosts } from '../Connections';
 import { ServerPanel } from './ServerPanel';
 import { common, wantAgent } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -24,9 +26,19 @@ import { Chat } from './Chat';
 import { Conversation } from '../ThreadStream';
 import { Pairing, parsePairing, Project, Shell, T3Client, Thread } from '../T3Client';
 import { SettingsPanel } from './Settings';
-import { t } from '../Appearance';
-import { ConfigSnapshot, usableProviders } from '../ChatOptions';
-import { accent, accentSoft, bg, danger, dangerSoft, muted, selected, success, surface, surfaceAlt, track, text as ink } from '../Theme';
+import { savePreference, t } from '../Appearance';
+import { ConfigSnapshot } from '../ChatOptions';
+import { accent, accentSoft, bg, danger, dangerSoft, muted, selected, success, surface, surfaceAlt, track, text as ink, menuOptions, optionInk } from '../Theme';
+
+function running(thread: Thread): boolean {
+  return ['preparing', 'queued', 'starting', 'running'].includes(thread.status);
+}
+
+function sentAt(thread: Thread): string {
+  const sent = thread.latestUserAuthoredMessageAt === undefined ?
+    thread.latestRunRequestedAt : thread.latestUserAuthoredMessageAt;
+  return sent && (!thread.createdAt || sent > thread.createdAt) ? sent : thread.createdAt ?? thread.updatedAt;
+}
 
 function statusText(status: string): string {
   const labels: Record<string, string> = {
@@ -59,12 +71,21 @@ struct Index {
   @State chat?: Conversation = undefined;
   private parents: Conversation[] = [];
   @State wide: boolean = false;
-  @State alerts: boolean = false;
+  @StorageLink('alerts') alerts: boolean = false;
   @State offline: boolean = false;
   private sync?: ShellStream;
   @State private streamReady: boolean = false;
   private retry = -1;
-  private delay = 1500;
+  private failures: number = 0;
+  private renewalTimer: number = -1;
+  private recoveredTimer: number = -1;
+  private noNetwork: boolean = false;
+  private wakePending: boolean = false;
+  @State private recovery: string = '';
+  @State private blocked: boolean = false;
+  @State private restored: boolean = false;
+  @State private restoringLogin: boolean = false;
+  private relayController: webview.WebviewController = new webview.WebviewController();
   @State hosts: Host[] = [];
   @State current?: Host = undefined;
   @State settings: boolean = false;
@@ -74,6 +95,7 @@ struct Index {
   @StorageProp('theme') theme: string = 'system';
   @StorageProp('navStyle') navStyle: string = 'oneui';
   @StorageProp('listStyle') listStyle: string = 'standard';
+  @StorageLink('workingExpanded') workingExpanded: boolean = false;
   @StorageProp('lang') lang: string = 'zh';
   @State connectTunnel: boolean = false;
   @State toolsOpen: boolean = false;
@@ -92,6 +114,9 @@ struct Index {
   private archiveRequest = 0;
   @State managing: boolean = false;
   @State items: Thread[] = [];
+  private sessionList: ListScroller = new ListScroller();
+  private reminderOpen: boolean = false;
+  private quickBusy: boolean = false;
   @State editProject?: Project = undefined;
   @State query: string = '';
   @State matches: Match[] = [];
@@ -144,6 +169,13 @@ struct Index {
     this.error = '';
     this.target = client.origin;
     this.loginOpen = false;
+    this.chat = undefined;
+    this.parents = [];
+    this.selected = '';
+    this.resetList();
+    this.archived = false;
+    this.resetRecovery();
+    this.sync?.close();
     await this.activate(client, computer.environmentId, computer.label);
     const warning = this.error;
     this.busy = false;
@@ -163,16 +195,8 @@ struct Index {
     }
     try {
       this.network = connection.createNetConnection();
-      this.network.on('netAvailable', () => {
-        clearTimeout(this.networkTimer);
-        if (this.connected) {
-          this.networkTimer = setTimeout(() => {
-            if (this.connected && !this.busy && !this.hidden) {
-              this.load();
-            }
-          }, 700);
-        }
-      });
+      this.network.on('netAvailable', () => this.networkChanged(true));
+      this.network.on('netLost', () => this.networkChanged(false));
       this.network.register(() => {});
     } catch {
       // Socket close events also trigger recovery on devices without network monitoring.
@@ -196,12 +220,32 @@ struct Index {
     }
   }
 
+  private async restoreGrant(client: T3Client, host: Host, accountId: string): Promise<Pairing> {
+    const active = (): boolean => this.client === client && this.current?.id === host.id;
+    if (!active() || this.restoringLogin) throw new Error('中继登录暂不可用，请重试。');
+    this.restoringLogin = true;
+    try {
+      await restoreRelayCookies();
+      const token = await restoredToken(this.relayController, accountId, active);
+      if (!active()) throw new Error('连接已切换。');
+      const computer: Computer = { environmentId: host.environmentId, label: host.name,
+        endpoint: { httpBaseUrl: host.origin } };
+      return await bootstrap(token, computer);
+    } finally {
+      this.restoringLogin = false;
+    }
+  }
+
   private async choose(host: Host, restoring: boolean = false): Promise<void> {
     this.busy = true;
     try {
       const client = new T3Client(host.origin);
       client.restore(await session(host.id));
       client.routes(host);
+      const accountId = client.accountId;
+      if (client.isCloud() && accountId) {
+        client.cloudGrant = () => this.restoreGrant(client, host, accountId);
+      }
       if (!restoring) {
         await saveHosts(this.hosts, host.id);
       }
@@ -272,10 +316,18 @@ struct Index {
     }
   }
 
+  private saveAlerts(enabled: boolean): void {
+    this.alerts = enabled;
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    if (context) {
+      savePreference(context, 'alerts', enabled ? 'true' : 'false');
+    }
+  }
+
   private async toggleAlerts(): Promise<void> {
     if (this.changingAlerts) return;
     if (this.alerts) {
-      this.alerts = false;
+      this.saveAlerts(false);
       return;
     }
     this.changingAlerts = true;
@@ -286,8 +338,9 @@ struct Index {
         await notificationManager.requestEnableNotification(this.getUIContext().getHostContext() as common.UIAbilityContext);
       }
       if (this.client === client) {
-        this.alerts = await notificationManager.isNotificationEnabled();
-        if (!this.alerts) {
+        if (await notificationManager.isNotificationEnabled()) {
+          this.saveAlerts(true);
+        } else {
           this.error = '请在系统设置中允许通知。';
         }
       }
@@ -298,12 +351,105 @@ struct Index {
     }
   }
 
-  private scheduleRetry(): void {
-    this.offline = true;
+  private networkChanged(available: boolean): void {
+    clearTimeout(this.networkTimer);
+    this.networkTimer = setTimeout(async () => {
+      if (!this.connected || this.blocked) return;
+      try {
+        this.noNetwork = (await connection.getDefaultNet()).netId === 0;
+      } catch {
+        this.noNetwork = !available;
+      }
+      if (!this.connected || this.blocked) return;
+      if (this.noNetwork) {
+        clearTimeout(this.recoveredTimer);
+        clearTimeout(this.renewalTimer);
+        clearTimeout(this.retry);
+        this.sync?.close();
+        this.streamReady = false;
+        this.offline = true;
+        this.restored = false;
+        this.recovery = t('网络不可用，联网后自动恢复', 'Offline. Waiting for a network.');
+      } else if (!this.hidden || this.connectionTask >= 0) {
+        this.retryNow();
+      }
+    }, 450);
+  }
+
+  private resetRecovery(): void {
     clearTimeout(this.retry);
+    clearTimeout(this.renewalTimer);
+    clearTimeout(this.recoveredTimer);
+    this.blocked = false;
+    this.restored = false;
+    this.failures = 0;
+    this.recovery = '';
+    this.wakePending = false;
+    this.noNetwork = false;
+  }
+
+  private retryNow(): void {
+    if (this.blocked) {
+      if (this.client?.isCloud()) {
+        this.loginOpen = true;
+      } else {
+        this.signOut();
+      }
+      return;
+    }
+    this.noNetwork = false;
+    if (this.busy) {
+      this.wakePending = true;
+      return;
+    }
+    clearTimeout(this.retry);
+    if (this.offline) this.recovery = t('正在重新连接…', 'Reconnecting…');
+    this.load();
+  }
+
+  private ready(client: T3Client): void {
+    if (this.client !== client) return;
+    const recovered = this.offline;
+    this.resetRecovery();
+    this.offline = false;
+    this.streamReady = true;
+    if (recovered) {
+      this.restored = true;
+      this.recovery = t('已恢复连接', 'Back online');
+      this.recoveredTimer = setTimeout(() => { this.restored = false; this.recovery = ''; }, 2200);
+    }
+    const delay = client.renewalDelay();
+    if (delay) {
+      this.renewalTimer = setTimeout(() => {
+        if (this.client === client && (!this.hidden || this.connectionTask >= 0)) this.retryNow();
+      }, delay);
+    }
+  }
+
+  private scheduleRetry(reason: string = '', lost: boolean = false): void {
+    this.offline = true;
+    this.restored = false;
+    clearTimeout(this.retry);
+    clearTimeout(this.recoveredTimer);
+    clearTimeout(this.renewalTimer);
+    this.blocked = /请在电脑端批准|中继授权失败|服务器地址已变化|登录授权已失效|登录页已关闭|会话已结束|重新登录|配对凭据|没有所需权限|服务器身份|项目列表格式|HTTP (400|401|403|404)|未接受登录令牌/.test(reason);
+    if (this.blocked) {
+      this.recovery = /批准|地址已变化|身份|格式|权限|HTTP (403|404)/.test(reason) ? reason :
+        (this.client?.isCloud() ? t('登录授权失效，请重新登录', 'Sign in again to reconnect') :
+          t('配对授权失效，请重新配对', 'Pair again to reconnect'));
+      return;
+    }
+    if (this.noNetwork) {
+      this.recovery = t('网络不可用，联网后自动恢复', 'Offline. Waiting for a network.');
+      return;
+    }
     if (this.hidden && this.suspendRequest < 0 && this.connectionTask < 0) return;
-    this.retry = setTimeout(() => this.load(), this.delay);
-    this.delay = Math.min(this.delay * 2, 30000);
+    const wait = retryDelay(this.failures, lost);
+    this.failures++;
+    const cause = /HTTP 5|离线/.test(reason) ? t('电脑暂不可达', 'Host unreachable') : t('连接中断', 'Disconnected');
+    this.recovery = cause + ' · ' + t('第 ', 'Retry ') + this.failures + t(' 次重试，约 ', ' in ~') +
+      Math.ceil(wait / 1000) + t(' 秒后', 's');
+    this.retry = setTimeout(() => this.retryNow(), wait);
   }
 
   private updateShell(snapshot: Shell): void {
@@ -329,6 +475,7 @@ struct Index {
   onPageHide(): void {
     if (this.hidden) return;
     this.hidden = true;
+    saveRelayCookies().catch(() => {});
     clearTimeout(this.networkTimer);
     this.sync?.cancelProbe();
     if (this.connected && this.sync && !this.offline) {
@@ -414,10 +561,10 @@ struct Index {
     this.hidden = false;
     this.endBackgroundSync();
     const sync = this.sync;
-    if (this.connected && (this.offline || (this.current?.tunnel && this.route === this.current.tunnel))) {
-      this.load();
+    if (this.connected && !this.blocked && (this.offline || (resumed && this.client?.renewalDelay() === 15000) || (this.current?.tunnel && this.route === this.current.tunnel))) {
+      this.retryNow();
     }
-    if (resumed && sync?.isReady()) {
+    if (resumed && !this.busy && !this.blocked && sync?.isReady()) {
       sync.probe(() => {
         if (this.sync !== sync) return;
         sync.close();
@@ -580,6 +727,20 @@ struct Index {
       if (this.client) {
         clearTimeout(this.retry);
         const client = this.client;
+        const host = this.current;
+        client.onRenewing = () => {
+          if (this.client !== client) return;
+          clearTimeout(this.recoveredTimer);
+          this.restored = false;
+          this.recovery = t('正在更新连接授权…', 'Renewing access…');
+        };
+        if (host) {
+          client.onRenew = async (next: Session) => {
+            if (this.client === client && this.current?.id === host.id) {
+              await store('session-' + host.id, JSON.stringify(next));
+            }
+          };
+        }
         let prepared: Promise<string> | undefined;
         const snapshot = initial ?? await client.snapshot((origin: string) => {
           // Only request a ticket after identity verification, and replace it on tunnel fallback.
@@ -596,7 +757,6 @@ struct Index {
         this.target = client.origin;
         this.route = client.origin;
         this.updateShell(snapshot);
-        this.offline = false;
         let sync = this.sync;
         if (!sync || !sync.isReady()) {
           sync?.close();
@@ -605,43 +765,50 @@ struct Index {
           this.streamGeneration++;
           this.streamReady = false;
           sync.open(client, snapshot, (next: Shell) => {
-            this.delay = 1500;
-            this.updateShell(next);
+            if (this.sync === sync) this.updateShell(next);
           }, (status: string, id: string, title: string) => {
-            if (this.alerts) {
-              notifyStatus(status, id, title).then((ok: boolean) => {
-                if (ok || this.client !== client) {
-                  return;
-                }
-                this.alerts = false;
-                this.error = '无法发送通知，请检查系统通知权限。';
-              });
-            }
-          }, () => {
+            if (!this.alerts) return;
+            if (!this.hidden && this.chat?.id === id) return;
+            const onlyNeeded = AppStorage.get<boolean>('notifyOnlyNeeded') ?? false;
+            if (onlyNeeded && status === 'completed') return;
+            notifyStatus(status, id, title).then((ok: boolean) => {
+              if (ok || this.client !== client) {
+                return;
+              }
+              this.saveAlerts(false);
+              this.error = '无法发送通知，请检查系统通知权限。';
+            });
+          }, (reason?: string) => {
+            if (this.sync !== sync) return;
             this.streamReady = false;
-            this.scheduleRetry();
+            this.scheduleRetry(reason, true);
           }, () => {
-            this.streamReady = true;
+            if (this.sync !== sync) return;
+            this.ready(client);
             if (this.archived) {
               this.loadArchive();
             }
           }, prepared);
           this.prefetch(sync, client);
-        } else if (this.archived) {
-          await this.loadArchive();
+        } else {
+          this.ready(client);
+          if (this.archived) await this.loadArchive();
         }
       }
     } catch (e) {
       const message = (e as Error).message ?? '';
-      if (this.client && !/^(配对凭据|没有所需权限|服务器身份)/.test(message)) {
-        this.scheduleRetry();
-      } else {
-        this.offline = false;
+      if (this.client) {
+        this.scheduleRetry(message);
+        return;
       }
       this.error = /^(请在电脑端批准|配对凭据|没有所需权限|服务器|项目列表)/.test(message) ? message :
         '连接失败，请检查网络和服务器地址。若链接已使用，请重新生成。';
     } finally {
       this.busy = false;
+      if (this.wakePending && this.client && !this.blocked) {
+        this.wakePending = false;
+        this.retryNow();
+      }
       this.handleSystem();
     }
   }
@@ -651,16 +818,13 @@ struct Index {
       if (this.client !== client || !sync.isReady()) {
         return;
       }
-      if (!client.catalogCache.length || Date.now() - client.catalogAt > 300000) {
+      if (!client.catalogConfig || Date.now() - client.catalogAt > 300000) {
         sync.call('server.getConfig', {}).then((value) => {
           if (this.client !== client) {
             return;
           }
-          const providers = usableProviders(value as ConfigSnapshot);
-          if (providers.length) {
-            client.catalogCache = providers;
-            client.catalogAt = Date.now();
-          }
+          client.catalogConfig = value as ConfigSnapshot;
+          client.catalogAt = Date.now();
         }).catch(() => {});
       }
     }).catch(() => {});
@@ -682,9 +846,8 @@ struct Index {
     this.sync = undefined;
     this.streamReady = false;
     this.chat = undefined;
-    this.alerts = false;
     this.offline = false;
-    this.delay = 1500;
+    this.resetRecovery();
     this.client = undefined;
     this.current = undefined;
     this.settings = false;
@@ -845,13 +1008,31 @@ struct Index {
     return (t: Thread) => (this.allProjects || t.projectId === this.selected) &&
       (!query || t.title.toLowerCase().includes(query) || t.group?.name.toLowerCase().includes(query) || hits.has(t.id)) &&
       (this.archived || (this.filter === '稍后' ? this.snoozed(t) :
-        (!!query || !this.snoozed(t)) && (this.filter !== '未读' || this.unread(t))));
+        (!!query || !this.snoozed(t)) && (this.filter !== '未读' || this.unread(t)) &&
+          (this.filter !== '置顶' || !!t.pinnedAt) && (this.filter !== '待处理' || t.status === 'waiting') &&
+          (this.filter !== '运行中' || running(t))));
   }
 
-  private threads(): Thread[] {
-    return (this.archived ? this.archive : this.shell.threads).filter(this.threadFilter())
-      .sort((a: Thread, b: Thread) => Number(!!b.pinnedAt) - Number(!!a.pinnedAt) ||
-        b.updatedAt.localeCompare(a.updatedAt));
+  private threads(): (Thread | number)[] {
+    const regular: Thread[] = [];
+    const working: Thread[] = [];
+    const include = this.threadFilter();
+    const groupRunning = !this.archived && !this.query.trim() && this.filter === '全部';
+    for (const thread of this.archived ? this.archive : this.shell.threads) {
+      if (!include(thread)) continue;
+      if (groupRunning && running(thread) && !thread.pinnedAt && !thread.group &&
+        !thread.pendingRuntimeRequest && !thread.pendingGuestMessageCount && thread.settledOverride !== 'settled') {
+        working.push(thread);
+      } else {
+        regular.push(thread);
+      }
+    }
+    regular.sort((a: Thread, b: Thread) => Number(!!b.pinnedAt) - Number(!!a.pinnedAt) ||
+      b.updatedAt.localeCompare(a.updatedAt));
+    if (!working.length) return regular;
+    const visible = this.workingExpanded ? working.sort((a: Thread, b: Thread) => sentAt(b).localeCompare(sentAt(a))) :
+      working.filter((thread: Thread) => thread.id === this.chat?.id);
+    return [...regular, working.length, ...visible];
   }
 
   private groups(): Group[] {
@@ -864,11 +1045,12 @@ struct Index {
     return Array.from(byId.values());
   }
 
-  private manageItems(threads: Thread[], project?: Project): void {
+  private manageItems(threads: Thread[], project?: Project, reminder: boolean = false): void {
     if (!this.sync || this.busy || !this.client?.canOperate || (this.selecting && !threads.length && !project)) {
       return;
     }
     this.items = threads;
+    this.reminderOpen = reminder;
     this.editProject = project;
     this.managing = true;
   }
@@ -884,7 +1066,7 @@ struct Index {
     }
     this.parents = [];
     const project = this.shell.projects.find((p: Project) => p.id === thread.projectId);
-    this.chat = { id: thread.id, title: thread.title, readOnly: this.archived || !this.client?.canOperate,
+    this.chat = { id: thread.id, title: thread.title, catalogProjectId: thread.projectId, readOnly: this.archived || !this.client?.canOperate,
       root: project?.workspaceRoot ?? '', worktreePath: thread.worktreePath };
     if (!this.chat.readOnly) {
       this.sync?.call('orchestration.dispatchCommand', { commandId: util.generateRandomUUID(),
@@ -897,17 +1079,20 @@ struct Index {
   toolsPanel() {
     if (!this.streamReady) {
       Column() {
-        if (this.error || this.offline) {
-          Notice({ message: this.error || t('列表同步中断，正在重连…', 'Sync interrupted, reconnecting…'), tone: 'muted' })
+        if (this.recovery || this.error) {
+          Notice({ message: this.recovery || this.error, tone: this.blocked ? 'danger' : 'warning',
+            actionLabel: this.blocked ? t('重新授权', 'Authorize') : t('立即重试', 'Retry now'),
+            onAction: () => { this.toolsOpen = false; this.retryNow(); } })
         } else {
           CenteredLoading()
         }
       }.width('100%').height('100%').padding(20).backgroundColor(bg)
     } else if (this.automationPanel && this.sync) {
-      Automation({ stream: this.sync, projects: this.shell.projects, threads: this.shell.threads })
+      Automation({ stream: this.sync, projects: this.shell.projects, threads: this.shell.threads,
+        canOperate: !!this.client?.canOperate, selectedProject: this.allProjects ? '' : this.selected })
     } else if (this.sync && this.client) {
-      Admin({ stream: this.sync, client: this.client, initialTab: this.page === 'usage' ? 4 : 0, projects: this.shell.projects,
-        thread: this.shell.threads.find((item: Thread) => item.id === this.selected) })
+      Admin({ stream: this.sync, client: this.client, projects: this.shell.projects,
+        selectedProject: this.allProjects ? '' : this.selected })
     }
   }
 
@@ -915,6 +1100,7 @@ struct Index {
   management() {
     if (this.sync) {
       Management({ stream: this.sync, threads: this.items, project: this.editProject,
+        reminder: this.reminderOpen,
         groups: this.groups(), archived: this.archived, access: !!this.client?.canManage,
         defaultModel: this.shell.threads.slice().sort((a: Thread, b: Thread) =>
           b.updatedAt.localeCompare(a.updatedAt))[0]?.modelSelection,
@@ -945,7 +1131,7 @@ struct Index {
     const thread = this.shell.threads.find((t: Thread) => t.id === id);
     const project = this.shell.projects.find((p: Project) => p.id === thread?.projectId);
     this.parents.push(parent);
-    this.chat = { id, title: thread?.title ?? title, root: project?.workspaceRoot ?? parent.root,
+    this.chat = { id, title: thread?.title ?? title, catalogProjectId: thread?.projectId ?? parent.catalogProjectId, root: project?.workspaceRoot ?? parent.root,
       worktreePath: thread?.worktreePath, readOnly: parent.readOnly || this.shell.archivedThreads.some((t: Thread) => t.id === id) };
   }
 
@@ -964,7 +1150,7 @@ struct Index {
     this.error = '';
     this.parents = [];
     this.chat = { id: util.generateRandomUUID(), title: '新会话', readOnly: false,
-      projectId: this.selected, model, root: project?.workspaceRoot ?? '' };
+      projectId: this.selected, catalogProjectId: this.selected, model, root: project?.workspaceRoot ?? '' };
   }
 
   @Builder
@@ -1118,13 +1304,21 @@ struct Index {
     }.layoutWeight(1).width('100%').scrollBar(BarState.Off)
   }
 
+  private filterLabel(name: string): string {
+    const labels: Record<string, string> = { '全部': 'All', '未读': 'Unread', '稍后': 'Later',
+      '置顶': 'Pinned', '待处理': 'Waiting', '运行中': 'Running' };
+    return t(name, labels[name] ?? name);
+  }
+
   @Builder
   filterMenu() {
     Menu() {
       if (!this.archived) {
-        ForEach(['全部', '未读', '稍后'], (name: string) => {
-          MenuItem({ content: t(name, name === '全部' ? 'All' : name === '未读' ? 'Unread' : 'Later'),
-            labelInfo: this.filter === name ? '✓' : '' }).onClick(() => { this.filter = name; })
+        ForEach(['全部', '未读', '运行中', '待处理', '置顶', '稍后'], (name: string) => {
+          MenuItem({ content: this.filterLabel(name),
+            labelInfo: this.filter === name ? '✓' : '' })
+            .contentFontColor(this.filter === name ? optionInk : ink).labelFontColor(optionInk)
+            .onClick(() => { this.filter = name; })
         })
       }
       if (this.client?.canOperate) {
@@ -1139,7 +1333,7 @@ struct Index {
     if (this.page === 'usage') return t('用量', 'Usage');
     if (!this.allProjects && !this.selected) return t('项目', 'Projects');
     return this.allProjects ? (this.archived ? t('已归档', 'Archived') : this.filter !== '全部' ?
-      t(this.filter, this.filter === '未读' ? 'Unread' : 'Later') : t('会话', 'Threads')) :
+      this.filterLabel(this.filter) : t('会话', 'Threads')) :
       this.shell.projects.find((p: Project) => p.id === this.selected)?.title ?? '';
   }
 
@@ -1164,6 +1358,16 @@ struct Index {
         }
       }
       if (this.page === 'threads' && this.selecting) {
+        Button(this.checked.length ? t('清空', 'Clear') : t('全选', 'All')).height(34).fontSize(14)
+          .fontColor(accent).backgroundColor(surfaceAlt).onClick(() => {
+            const ids: string[] = [];
+            if (!this.checked.length) {
+              for (const row of this.threads()) {
+                if (typeof row !== 'number') ids.push(row.id);
+              }
+            }
+            this.checked = ids;
+          })
         Button(t('管理 ', 'Manage ') + this.checked.length).height(34).fontSize(14).enabled(!!this.checked.length)
           .onClick(() => this.manageItems((this.archived ? this.archive : this.shell.threads)
             .filter((v: Thread) => this.checked.includes(v.id))))
@@ -1178,9 +1382,115 @@ struct Index {
         Button({ type: ButtonType.Circle }) {
           Image($r('app.media.ui_filter')).width(24).height(24)
         }.width(42).height(42).padding(0).backgroundColor(this.filter === '全部' ? Color.Transparent : accentSoft)
-          .accessibilityText(t('筛选', 'Filter')).bindMenu(this.filterMenu())
+          .accessibilityText(t('筛选', 'Filter')).bindMenu(this.filterMenu(), menuOptions)
       }
     }.width('100%').height(42)
+  }
+
+  private async quickAction(thread: Thread, action: string): Promise<void> {
+    const stream = this.sync;
+    if (!stream || !this.client?.canOperate || this.selecting || this.quickBusy) return;
+    this.quickBusy = true;
+    try {
+      this.sessionList.closeAllSwipeActions();
+      if (action === 'snooze') {
+        this.manageItems([thread], undefined, true);
+        return;
+      }
+      await stream.call('orchestration.dispatchCommand', { type: 'thread.' + action,
+        commandId: util.generateRandomUUID(), threadId: thread.id,
+        reason: action === 'unsnooze' ? 'user' : undefined,
+        visitedAt: action === 'visit' ? new Date().toISOString() : undefined });
+    } catch (err) {
+      if (this.sync === stream) this.error = (err as Error).message;
+    } finally {
+      this.quickBusy = false;
+    }
+  }
+
+  @Builder
+  swipeStart(thread: Thread) {
+    Button(thread.pinnedAt ? t('取消置顶', 'Unpin') : t('置顶', 'Pin')).height(40).fontSize(14)
+      .backgroundColor(accentSoft).fontColor(accent).margin({ right: 8 })
+      .onClick(() => this.quickAction(thread, thread.pinnedAt ? 'unpin' : 'pin'))
+  }
+
+  @Builder
+  swipeEnd(thread: Thread) {
+    Row({ space: 6 }) {
+      if (this.unread(thread) || thread.latestRunCompletedAt || thread.lastResultAt) {
+        Button(this.unread(thread) ? t('已读', 'Read') : t('未读', 'Unread')).height(40).fontSize(14)
+          .backgroundColor(surfaceAlt).fontColor(ink)
+          .onClick(() => this.quickAction(thread, this.unread(thread) ? 'visit' : 'mark-unread'))
+      }
+      Button(this.snoozed(thread) ? t('取消提醒', 'Unsnooze') : t('稍后', 'Snooze')).height(40).fontSize(14)
+        .backgroundColor(accentSoft).fontColor(accent)
+        .onClick(() => this.quickAction(thread, this.snoozed(thread) ? 'unsnooze' : 'snooze'))
+    }.padding({ left: 8 })
+  }
+
+  private threadKey(t: Thread): string {
+    return JSON.stringify([t.id, t.title, t.updatedAt, t.status, t.group, t.pinnedAt, t.snoozedUntil,
+        t.lastVisitedAt, t.latestRunCompletedAt, t.lastResultAt, t.latestRunQuiet, t.modelSelection?.instanceId, t.handoff?.state, this.archived, this.allProjects, this.chat?.id === t.id, this.listStyle,
+        this.lang, this.selecting, this.client?.canOperate, this.matches.find((m: Match) => m.threadId === t.id)?.snippet]);
+  }
+
+  @Builder
+  threadRow(thread: Thread) {
+    ListItem() {
+      Row({ space: 6 }) {
+        if (this.selecting) {
+          Text(this.checked.includes(thread.id) ? '●' : '○').fontSize(22).fontColor(accent)
+        }
+        Column({ space: 7 }) {
+          Row({ space: 9 }) {
+            Text((this.shell.projects.find((p: Project) => p.id === thread.projectId)?.title || '·')
+              .slice(0, 1).toUpperCase()).fontSize(13).fontWeight(FontWeight.Bold).fontColor(ink)
+              .width(23).height(23).textAlign(TextAlign.Center).backgroundColor(track).borderRadius(7)
+            if (this.unread(thread)) {
+              Column().width(8).height(8).borderRadius(4).backgroundColor(accent).margin({ top: 7 }).accessibilityText(t('未读', 'Unread'))
+            }
+            Text((thread.pinnedAt ? t('置顶 · ', 'Pinned · ') : '') + thread.title)
+              .fontColor(ink).fontWeight(this.unread(thread) ? FontWeight.Bold : FontWeight.Medium)
+              .fontSize(this.listStyle === 'compact' ? 15 : 16).layoutWeight(1)
+              .maxLines(this.listStyle === 'compact' ? 1 : 2).textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.listStyle === 'compact' && ['running', 'waiting', 'failed', 'queued'].includes(thread.status)) {
+              Text(statusText(thread.status)).fontSize(12).fontColor(thread.status === 'failed' ? danger : accent)
+            }
+            Text(this.timeLabel(thread.updatedAt)).fontSize(12).fontColor(muted)
+          }.width('100%').alignItems(VerticalAlign.Top)
+          if (this.query && this.matches.some((m: Match) => m.threadId === thread.id)) {
+            Text(this.matches.find((m: Match) => m.threadId === thread.id)?.snippet ?? '')
+              .fontColor(muted).fontSize(13).maxLines(2)
+          }
+          if (this.listStyle !== 'compact') {
+            Row({ space: 6 }) {
+              Text([this.allProjects ? this.shell.projects.find((p: Project) => p.id === thread.projectId)?.title :
+                this.current?.name || this.target, thread.group?.name].filter((v?: string) => !!v).join(' · '))
+                .fontSize(12).fontColor(muted).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (this.snoozed(thread)) {
+                Text(t('提醒 · ', 'Reminder · ') + new Date(thread.snoozedUntil!).toLocaleString()).fontSize(12).fontColor(muted)
+              } else if (thread.status !== 'idle') {
+                Text(statusText(thread.status)).fontSize(12).fontColor(thread.status === 'failed' ? danger : accent)
+              }
+              Text(thread.modelSelection?.instanceId || '').fontSize(12).fontColor(muted).maxLines(1)
+                .constraintSize({ maxWidth: '32%' }).textOverflow({ overflow: TextOverflow.Ellipsis })
+            }.width('100%')
+            if (thread.handoff) {
+              Text(t('交接 · ', 'Handoff · ') + thread.handoff.label + ' · ' + thread.handoff.state).fontSize(13).fontColor(accent)
+            }
+          }
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      }.width('100%').padding({ left: 12, right: 12, top: this.listStyle === 'compact' ? 9 : 13, bottom: this.listStyle === 'compact' ? 9 : 13 })
+      .backgroundColor(this.chat?.id === thread.id ? selected : surfaceAlt).borderRadius(18)
+    }.enabled(!this.busy || !!this.sync?.isReady()).onClick(() => this.openThread(thread))
+    .swipeAction(this.archived || this.selecting || !this.client?.canOperate ? {} : {
+      start: this.swipeStart.bind(this, thread), end: this.swipeEnd.bind(this, thread),
+      edgeEffect: SwipeEdgeEffect.None
+    })
+    .gesture(LongPressGesture().onAction(() => {
+      if (this.client?.canOperate && !this.selecting) this.manageItems([thread]);
+    }))
   }
 
   @Builder
@@ -1195,54 +1505,25 @@ struct Index {
         Blank()
       }
     }
-    List({ space: this.listStyle === 'compact' ? 4 : 8 }) {
-      ForEach(this.threads(), (thread: Thread) => {
-        ListItem() {
-          Row({ space: 6 }) {
-            if (this.selecting) {
-              Text(this.checked.includes(thread.id) ? '●' : '○').fontSize(22).fontColor(accent)
-            }
-            Column({ space: 7 }) {
-              Row({ space: 9 }) {
-                Text((this.shell.projects.find((p: Project) => p.id === thread.projectId)?.title || '·')
-                  .slice(0, 1).toUpperCase()).fontSize(13).fontWeight(FontWeight.Bold).fontColor(ink)
-                  .width(23).height(23).textAlign(TextAlign.Center).backgroundColor(track).borderRadius(7)
-                Text((this.unread(thread) ? '● ' : '') + (thread.pinnedAt ? t('置顶 · ', 'Pinned · ') : '') + thread.title)
-                  .fontColor(ink).fontWeight(this.unread(thread) ? FontWeight.Bold : FontWeight.Medium)
-                  .fontSize(this.listStyle === 'compact' ? 15 : 16).layoutWeight(1)
-                  .maxLines(this.listStyle === 'compact' ? 1 : 2).textOverflow({ overflow: TextOverflow.Ellipsis })
-                Text(this.timeLabel(thread.updatedAt)).fontSize(12).fontColor(muted)
-              }.width('100%').alignItems(VerticalAlign.Top)
-              if (this.query && this.matches.some((m: Match) => m.threadId === thread.id)) {
-                Text(this.matches.find((m: Match) => m.threadId === thread.id)?.snippet ?? '')
-                  .fontColor(muted).fontSize(13).maxLines(2)
-              }
-              if (this.listStyle !== 'compact') {
-                Row({ space: 6 }) {
-                  Text([this.current?.name || this.target, thread.group?.name].filter((v?: string) => !!v).join(' · '))
-                    .fontSize(12).fontColor(muted).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                  if (this.snoozed(thread)) {
-                    Text(t('提醒 · ', 'Reminder · ') + new Date(thread.snoozedUntil!).toLocaleString()).fontSize(12).fontColor(muted)
-                  } else if (thread.status !== 'idle') {
-                    Text(statusText(thread.status)).fontSize(12).fontColor(thread.status === 'failed' ? danger : accent)
-                  }
-                  Text(thread.modelSelection?.instanceId || '').fontSize(12).fontColor(muted).maxLines(1)
-                    .constraintSize({ maxWidth: '32%' }).textOverflow({ overflow: TextOverflow.Ellipsis })
-                }.width('100%')
-                if (thread.handoff) {
-                  Text(t('交接 · ', 'Handoff · ') + thread.handoff.label + ' · ' + thread.handoff.state).fontSize(13).fontColor(accent)
-                }
-              }
-            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-          }.width('100%').padding({ left: 12, right: 12, top: this.listStyle === 'compact' ? 9 : 13, bottom: this.listStyle === 'compact' ? 9 : 13 })
-          .backgroundColor(this.chat?.id === thread.id ? selected : surfaceAlt).borderRadius(18)
-        }.enabled(!this.busy || !!this.sync?.isReady()).onClick(() => this.openThread(thread))
-        .gesture(LongPressGesture().onAction(() => {
-          if (this.client?.canOperate && !this.selecting) this.manageItems([thread]);
-        }))
-      }, (t: Thread) => JSON.stringify([t.id, t.title, t.updatedAt, t.status, t.group, t.pinnedAt, t.snoozedUntil,
-        t.lastVisitedAt, t.modelSelection?.instanceId, t.handoff?.state, this.archived, this.allProjects, this.chat?.id === t.id, this.listStyle,
-        this.lang, this.matches.find((m: Match) => m.threadId === t.id)?.snippet]))
+    List({ scroller: this.sessionList, space: this.listStyle === 'compact' ? 4 : 8 }) {
+      ForEach(this.threads(), (item: Thread | number) => {
+        if (typeof item === 'number') {
+          ListItem() {
+            Row({ space: 8 }) {
+              Text(t('运行中', 'Running')).fontSize(14).fontWeight(FontWeight.Medium).fontColor(muted).layoutWeight(1)
+              Text(String(item)).fontSize(14).fontColor(muted)
+              Image($r('app.media.ui_back')).width(14).height(14).opacity(0.55)
+                .rotate({ angle: this.workingExpanded ? -90 : 180 })
+            }.width('100%').height(44).padding({ left: 12, right: 12 })
+          }.onClick(() => {
+            this.workingExpanded = !this.workingExpanded;
+            savePreference(this.getUIContext().getHostContext() as common.UIAbilityContext,
+              'workingExpanded', String(this.workingExpanded));
+          })
+        } else {
+          this.threadRow(item)
+        }
+      }, (item: Thread | number) => typeof item === 'number' ? 'working-' + item : this.threadKey(item))
     }.layoutWeight(1).width('100%').scrollBar(BarState.Off)
   }
 
@@ -1372,7 +1653,8 @@ struct Index {
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
               Row({ space: 6 }) {
                 Column().width(7).height(7).borderRadius(4).backgroundColor(this.offline ? muted : success)
-                Text(this.offline ? t('重连中', 'Reconnecting') : t('已连接', 'Connected')).fontSize(12).fontColor(muted)
+                Text(this.blocked ? t('需处理', 'Action required') : this.offline ? t('已离线', 'Offline') :
+                  this.streamReady ? t('已连接', 'Connected') : t('同步中', 'Syncing')).fontSize(12).fontColor(muted)
               }
             }.alignItems(HorizontalAlign.Start).layoutWeight(1)
             Text('›').fontSize(21).fontColor(muted)
@@ -1398,7 +1680,7 @@ struct Index {
           Button({ type: ButtonType.Normal }) {
             Row({ space: 14 }) {
               Image($r('app.media.ui_bell')).width(21).height(21).opacity(0.78)
-              Text(t('通知', 'Notifications')).fontSize(16).fontWeight(FontWeight.Medium).fontColor(ink).layoutWeight(1)
+              Text(t('任务通知', 'Task notifications')).fontSize(16).fontWeight(FontWeight.Medium).fontColor(ink).layoutWeight(1)
               Toggle({ type: ToggleType.Switch, isOn: this.alerts }).selectedColor(accent)
                 .hitTestBehavior(HitTestMode.None)
             }.width('100%')
@@ -1493,14 +1775,15 @@ struct Index {
   @Builder
   sidebar() {
     Column({ space: 10 }) {
-      if (this.error) {
+      if (this.recovery) {
+        Notice({ message: this.recovery, tone: this.restored ? 'info' : this.blocked ? 'danger' : 'warning',
+          actionLabel: this.restored ? '' : this.blocked ? t('重新授权', 'Authorize') : t('立即重试', 'Retry now'),
+          onAction: () => this.retryNow() })
+      } else if (this.error) {
         Notice({ message: this.error, tone: 'danger', actionLabel: t('重试', 'Retry'),
           onAction: () => { this.load(); } })
       }
       if (this.connected) {
-        if (this.offline) {
-          Notice({ message: t('列表同步中断，正在重连…', 'Sync interrupted, reconnecting…'), tone: 'muted' })
-        }
         this.sidebarHeader()
         Column({ space: 10 }) {
           if (this.page === 'settings') {
@@ -1530,7 +1813,9 @@ struct Index {
         }.width('100%').layoutWeight(1).padding({ left: 4, right: 4 }).alignItems(HorizontalAlign.Start)
         Row() {
           this.navigation()
-        }.width('100%').bindSheet($$this.toolsOpen, this.toolsPanel(), { height: '94%', showClose: true })
+        }.width('100%').bindSheet($$this.toolsOpen, this.toolsPanel(), {
+          height: '94%', showClose: true, keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY
+        })
       } else if (this.page === 'settings') {
         SettingsPanel({ theme: this.theme, navStyle: this.navStyle, listStyle: this.listStyle, lang: this.lang })
           .width('100%').layoutWeight(1)
@@ -1547,9 +1832,19 @@ struct Index {
   }
 
   build() {
+    Stack() {
+    if (this.restoringLogin) {
+      Web({ src: signInPage, controller: this.relayController, incognitoMode: false })
+        .width(1).height(1).opacity(0).enabled(false).focusable(false)
+        .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mixedMode(MixedMode.None)
+        .onLoadIntercept((event) => event.data.isMainFrame() &&
+          !event.data.getRequestUrl().startsWith('https://accounts.t3.codes/'))
+    }
     if (this.loginOpen) {
-      this.cloudLogin()
-    } else if (!this.connected && !this.target && !this.direct && !this.error) {
+      Column() { this.cloudLogin() }.width('100%').height('100%')
+    }
+    if (!this.loginOpen) {
+    if (!this.connected && !this.target && !this.direct && !this.error) {
       Stack() {
         Welcome({ saved: this.hosts.length > 0, login: () => { this.loginOpen = true; },
           direct: () => { this.direct = true; } })
@@ -1567,7 +1862,8 @@ struct Index {
           if (this.chat && this.client) {
             Column() {
               ForEach([this.chat], (conversation: Conversation) => {
-                Chat({ chat: conversation, client: this.client!, streamGeneration: this.streamGeneration, connection: () => this.sync,
+                Chat({ chat: conversation, client: this.client!, recovery: this.recovery, blocked: this.blocked,
+                  restored: this.restored, retry: () => this.retryNow(), streamGeneration: this.streamGeneration, connection: () => this.sync,
                   back: () => this.leaveChat(),
                   openChild: (id: string, title: string) => this.openChild(id, title) })
               }, (conversation: Conversation) => conversation.id)
@@ -1595,5 +1891,7 @@ struct Index {
         }
       }.width('100%').height('100%')
     }
+    }
+    }.width('100%').height('100%')
   }
 }

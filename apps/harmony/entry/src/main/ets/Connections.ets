@@ -16,9 +16,11 @@ export interface Catalog {
 }
 
 export interface Session {
+  expiresAt?: number;
   token: string;
   proof?: boolean;
   cloud?: boolean;
+  accountId?: string;
   scope: string;
 }
 
@@ -80,15 +82,19 @@ export async function remember(host: Host, auth: Session, hosts: Host[]): Promis
   return next;
 }
 
-export async function forget(host: Host, hosts: Host[]): Promise<Host[]> {
-  const next = hosts.filter((h: Host) => h.id !== host.id);
+export async function erase(key: string): Promise<void> {
   try {
-    await asset.remove(attributes('session-' + host.id));
+    await asset.remove(attributes(key));
   } catch (e) {
     if ((e as BusinessError).code !== asset.ErrorCode.NOT_FOUND) {
       throw new Error('无法移除本机凭据');
     }
   }
+}
+
+export async function forget(host: Host, hosts: Host[]): Promise<Host[]> {
+  const next = hosts.filter((h: Host) => h.id !== host.id);
+  await erase('session-' + host.id);
   await saveHosts(next, '');
   return next;
 }

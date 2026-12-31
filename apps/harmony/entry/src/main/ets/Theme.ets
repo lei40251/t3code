@@ -23,3 +23,11 @@ export const codeInlineText: ResourceColor = $r('app.color.codeInlineText');
 export const quoteBg: ResourceColor = $r('app.color.quoteBg');
 export const tableHead: ResourceColor = $r('app.color.tableHead');
 export const tableRow: ResourceColor = $r('app.color.tableRow');
+
+export const menuSurface: ResourceColor = $r('app.color.menuSurface');
+export const menuOutline: ResourceColor = $r('app.color.menuOutline');
+export const optionInk: ResourceColor = $r('app.color.optionInk');
+export const menuOptions: MenuOptions = {
+  backgroundColor: menuSurface, backgroundBlurStyle: BlurStyle.NONE,
+  outlineWidth: 1, outlineColor: menuOutline
+};

@@ -2,7 +2,7 @@ import { proof, deviceCode } from './Proof';
 import { Host, Session } from './Connections';
 import { url, util } from '@kit.ArkTS';
 import { http } from '@kit.NetworkKit';
-import type { Option, Provider } from './ChatOptions';
+import type { Option, ConfigSnapshot } from './ChatOptions';
 
 export interface Pairing {
   origin: string;
@@ -30,6 +30,12 @@ interface Handoff {
 }
 
 export interface Thread {
+  createdAt?: string;
+  latestUserAuthoredMessageAt?: string | null;
+  latestRunRequestedAt?: string | null;
+  pendingRuntimeRequest?: Object | null;
+  pendingGuestMessageCount?: number;
+  settledOverride?: string | null;
   group?: Group | null;
   handoff?: Handoff;
   lastVisitedAt?: string | null;
@@ -66,6 +72,7 @@ interface SocketTicket {
 }
 
 interface TokenResponse {
+  expires_in?: number;
   scope: string;
   access_token: string;
   token_type: string;
@@ -146,6 +153,12 @@ export async function request(endpoint: string, options: http.HttpRequestOptions
       if (response.responseCode === 403 && detail.includes('connect_approval_pending')) {
         throw new Error('请在电脑端批准此设备，核对验证码 ' + await deviceCode() + ' 后重试。');
       }
+      if (stage === '续期' && [400, 401, 403].includes(response.responseCode)) {
+        throw new Error('登录授权已失效');
+      }
+      if (response.responseCode === 401 && (stage === '读取工作区' || stage === '连接会话')) {
+        throw new Error('登录授权已失效');
+      }
       if (stage) {
         throw cloudFailure(stage, response.responseCode, detail);
       }
@@ -163,7 +176,12 @@ export async function request(endpoint: string, options: http.HttpRequestOptions
   }
 }
 
+interface Capabilities {
+  accessTokenRenewal?: boolean;
+}
+
 export interface Descriptor {
+  capabilities?: Capabilities;
   environmentId: string;
   label: string;
   serverVersion: string;
@@ -187,7 +205,13 @@ interface ActionResult {
   revoked?: boolean;
 }
 
+export function retryDelay(failures: number, lost: boolean): number {
+  const ceiling = lost && failures === 0 ? 250 : Math.min(300000, 2000 * 2 ** Math.min(failures, 8));
+  return Math.round(ceiling * (0.5 + Math.random() / 2));
+}
+
 export class T3Client {
+  onRenewing?: () => void;
   private token: string = '';
   canOperate: boolean = false;
   canReadFiles: boolean = false;
@@ -196,14 +220,68 @@ export class T3Client {
 
   private signed = false;
   private cloud = false;
+  accountId?: string;
   private scope: string = '';
   origin: string;
   private primary: string;
+  private expiresAt: number = 0;
+  private renewable: boolean = false;
+  private renewing?: Promise<void>;
+  private hostId: string = '';
+  cloudGrant?: () => Promise<Pairing>;
+  onRenew?: (session: Session) => Promise<void>;
+
+  isCloud(): boolean { return this.cloud; }
+
+  outboxKey(thread: string): string {
+    return 'outbox/' + this.hostId + '/' + this.draftKey(thread);
+  }
+
+  renewalDelay(): number {
+    if (!this.expiresAt || !(this.cloud ? this.cloudGrant : this.renewable)) return 0;
+    return Math.max(15000, Math.min(86400000, this.expiresAt - Date.now() - 60000));
+  }
+
+  async renew(origin: string, rejected: boolean = false): Promise<void> {
+    if (!rejected && (!this.expiresAt || this.expiresAt > Date.now() + 61000)) return;
+    if (!this.signed || !(this.cloud ? this.cloudGrant : this.renewable)) {
+      if (rejected) throw new Error('登录授权已失效');
+      return;
+    }
+    if (!this.renewing) {
+      this.onRenewing?.();
+      this.renewing = this.exchange(origin).finally(() => { this.renewing = undefined; });
+    }
+    return this.renewing;
+  }
+
+  private async exchange(origin: string): Promise<void> {
+    const body = new url.URLParams();
+    body.append('grant_type', 'urn:ietf:params:oauth:grant-type:token-exchange');
+    body.append('requested_token_type', 'urn:ietf:params:oauth:token-type:access_token');
+    if (this.cloud && this.cloudGrant) {
+      const grant = await this.cloudGrant();
+      if (grant.origin !== this.primary) throw new Error('服务器身份已改变，请重新登录。');
+      origin = grant.origin;
+      body.append('subject_token_type', 'urn:t3:params:oauth:token-type:environment-bootstrap');
+      body.append('subject_token', grant.credential);
+      body.append('scope', this.scope);
+    } else {
+      body.append('subject_token_type', 'urn:ietf:params:oauth:token-type:access_token');
+      body.append('subject_token', this.token);
+    }
+    const endpoint = origin + '/oauth/token';
+    const data = await request(endpoint, { method: http.RequestMethod.POST,
+      header: { 'Content-Type': 'application/x-www-form-urlencoded', 'DPoP': await proof('POST', endpoint) },
+      extraData: body.toString() }, '续期');
+    this.accept(JSON.parse(data) as TokenResponse, this.cloud);
+    await this.onRenew?.(this.credentials());
+  }
   private tunnel: string = '';
   private environmentId: string = '';
   canManage: boolean = false;
   canConnect: boolean = false;
-  catalogCache: Provider[] = [];
+  catalogConfig?: ConfigSnapshot;
   catalogAt: number = 0;
 
   constructor(origin: string) {
@@ -256,20 +334,26 @@ export class T3Client {
       header: { 'Content-Type': 'application/x-www-form-urlencoded', 'DPoP': await proof('POST', endpoint) },
       extraData: body.toString()
     }, cloud ? '电脑会话授权' : '');
-    const session = JSON.parse(result) as TokenResponse;
+    this.accept(JSON.parse(result) as TokenResponse, cloud);
+  }
+
+  private accept(session: TokenResponse, cloud: boolean): void {
     if (session.token_type !== 'DPoP' || !session.access_token) {
       throw new Error('服务器未返回绑定本机的会话。');
     }
-    this.restore({ token: session.access_token, scope: session.scope, proof: true, cloud });
+    this.restore({ token: session.access_token, scope: session.scope, proof: true, cloud, accountId: this.accountId,
+      expiresAt: session.expires_in ? Date.now() + session.expires_in * 1000 : 0 });
   }
 
   credentials(): Session {
-    return { token: this.token, scope: this.scope, proof: this.signed, cloud: this.cloud };
+    return { token: this.token, scope: this.scope, proof: this.signed, cloud: this.cloud, accountId: this.accountId, expiresAt: this.expiresAt };
   }
 
   restore(session: Session): void {
+    this.expiresAt = session.expiresAt ?? 0;
     this.signed = session.proof === true;
     this.cloud = session.cloud === true;
+    this.accountId = session.accountId;
     this.token = session.token;
     this.scope = session.scope;
     this.canManage = this.scope.split(' ').includes('access:write') && this.scope.split(' ').includes('access:read');
@@ -284,6 +368,7 @@ export class T3Client {
   }
 
   routes(host: Host): void {
+    this.hostId = host.id;
     this.environmentId = host.environmentId;
     this.tunnel = host.tunnel;
     if (!this.tunnel) {
@@ -298,6 +383,7 @@ export class T3Client {
     if (!data.environmentId || (this.environmentId && this.environmentId !== data.environmentId)) {
       throw new Error('服务器身份已改变，请重新配对。');
     }
+    this.renewable = data.capabilities?.accessTokenRenewal === true;
     return data;
   }
 
@@ -340,11 +426,18 @@ export class T3Client {
     }
   }
 
-  async socketUrl(origin: string = this.origin): Promise<string> {
+  async socketUrl(origin: string = this.origin, retried: boolean = false): Promise<string> {
+    await this.renew(origin);
+    const previous = this.token;
     const result = await request(origin + '/api/auth/websocket-ticket/rpc', {
       method: http.RequestMethod.POST,
       header: await this.headers('POST', origin + '/api/auth/websocket-ticket/rpc')
+    }, '连接会话').catch(async (err: Error): Promise<string> => {
+      if (retried || err.message !== '登录授权已失效') throw err;
+      if (previous === this.token) await this.renew(origin, true);
+      return '';
     });
+    if (!result && !retried) return this.socketUrl(origin, true);
     const ticket = (JSON.parse(result) as SocketTicket).ticket;
     if (!ticket) {
       throw new Error('缺少连接凭证');
@@ -358,7 +451,7 @@ export class T3Client {
       return await this.readShell(this.primary, verified);
     } catch (e) {
       const message = (e as Error).message;
-      if (!this.tunnel || (message !== '网络请求失败' && !message.startsWith('服务器返回 HTTP 5'))) {
+      if (!this.tunnel || this.tunnel === this.primary || !/网络请求失败|请检查网络|HTTP 5|HTTP 408|隧道离线/.test(message)) {
         throw new Error(message);
       }
       return this.readShell(this.tunnel, verified);
@@ -371,9 +464,18 @@ export class T3Client {
     }
     verified?.(origin);
     const endpoint = origin + '/api/orchestration/shell';
-    const headers = await this.headers('GET', endpoint);
-    headers['x-t3-orchestration-protocol'] = '2';
-    const result = await request(endpoint, { method: http.RequestMethod.GET, header: headers }, this.cloud ? '读取工作区' : '');
+    await this.renew(origin);
+    const previous = this.token;
+    const read = async (): Promise<string> => {
+      const headers = await this.headers('GET', endpoint);
+      headers['x-t3-orchestration-protocol'] = '2';
+      return request(endpoint, { method: http.RequestMethod.GET, header: headers }, '读取工作区');
+    };
+    const result = await read().catch(async (err: Error): Promise<string> => {
+      if (err.message !== '登录授权已失效') throw err;
+      if (this.token === previous) await this.renew(origin, true);
+      return read();
+    });
     const shell = JSON.parse(result) as Shell;
     if (!Array.isArray(shell.projects) || !Array.isArray(shell.threads) || !Array.isArray(shell.archivedThreads)) {
       throw new Error('项目列表格式不兼容，请检查 T3 Server 版本。');

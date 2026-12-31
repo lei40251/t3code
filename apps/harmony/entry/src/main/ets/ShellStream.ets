@@ -132,8 +132,13 @@ interface Cursor {
 }
 
 export async function notifyStatus(status: string, threadId: string = '', title: string = ''): Promise<boolean> {
-  const label = status === 'waiting' ? t('有会话等待处理', 'A thread needs input') :
+  const label = status === 'waiting' ? t('等待处理', 'Needs input') :
     status === 'failed' ? t('任务失败', 'Run failed') : t('任务已完成', 'Run completed');
+  let hash = 0;
+  for (let i = 0; i < threadId.length; i++) {
+    hash = (hash * 31 + threadId.charCodeAt(i)) & 0x7fffffff;
+  }
+  const id = (hash % 100000) + 1;
   try {
     let agent: WantAgent | undefined = undefined;
     if (threadId) {
@@ -141,16 +146,16 @@ export async function notifyStatus(status: string, threadId: string = '', title:
       agent = await wantAgent.getWantAgent({
         wants: [{ bundleName, abilityName: 'EntryAbility', parameters: { threadId } }],
         actionType: wantAgent.OperationType.START_ABILITY,
-        requestCode: 1,
+        requestCode: id,
         actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
       });
     }
     const request: notificationManager.NotificationRequest = {
-      id: 1,
+      id,
       content: {
         notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-        normal: { title: title || 'T3 Code',
-          text: label + t('，点击打开会话。', '. Tap to open the thread.') }
+        normal: { title: title || label,
+          text: title ? label + t('，点击打开会话。', '. Tap to open the thread.') : t('点击打开会话。', 'Tap to open the thread.') }
       }
     };
     if (agent) {
@@ -335,7 +340,7 @@ export class ShellStream {
   }
 
   async open(client: T3Client, shell: Shell, changed: (shell: Shell) => void,
-    alert: (status: string, id: string, title: string) => void, lost: () => void, connected: () => void, prepared?: Promise<string>): Promise<void> {
+    alert: (status: string, id: string, title: string) => void, lost: (reason?: string) => void, connected: () => void, prepared?: Promise<string>): Promise<void> {
     const fail = (): void => {
       if (!this.closed) {
         this.close();
@@ -361,13 +366,8 @@ export class ShellStream {
       }
       this.socket.on('open', () => {
         if (this.closed) return;
-        this.ready = true;
-        const waiters = this.readyWaiters;
-        this.readyWaiters = [];
-        waiters.forEach((waiter: (ok: boolean) => void) => waiter(true));
         send(JSON.stringify({ _tag: 'Request', id: '1', tag: 'orchestration.subscribeShell',
           payload: cursor, headers: [] }));
-        connected();
       });
       this.socket.on('close', fail);
       this.socket.on('error', fail);
@@ -438,6 +438,13 @@ export class ShellStream {
             }
             current = applyChange(current, item, alert);
           }
+          if (!this.ready) {
+            this.ready = true;
+            const waiters = this.readyWaiters;
+            this.readyWaiters = [];
+            waiters.forEach((waiter: (ok: boolean) => void) => waiter(true));
+            connected();
+          }
           if (before !== current) {
             changed(current);
           }
@@ -447,8 +454,11 @@ export class ShellStream {
         }
       });
       await this.socket.connect(address, { pingInterval: 20, pongTimeout: 10 });
-    } catch {
-      fail();
+    } catch (err) {
+      if (!this.closed) {
+        this.close();
+        lost((err as Error).message);
+      }
     }
   }
 }

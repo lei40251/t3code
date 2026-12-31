@@ -1,7 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { applyTheme, savePreference } from '../Appearance';
-import { accent, accentSoft, bg, muted, surface, text as ink, surfaceAlt } from '../Theme';
+import { accent, bg, muted, surface, text as ink, surfaceAlt } from '../Theme';
 
 @Component
 struct ChoiceRow {
@@ -32,7 +32,9 @@ export struct SettingsPanel {
   @Prop navStyle: string = 'oneui';
   @Prop listStyle: string = 'standard';
   @Prop lang: string = 'zh';
-  @State private notifications: boolean = false;
+  @StorageLink('alerts') alerts: boolean = false;
+  @StorageLink('notifyOnlyNeeded') notifyOnlyNeeded: boolean = false;
+  @State private permission: boolean = false;
 
   private tr(zh: string, en: string): string {
     return this.lang === 'en' ? en : zh;
@@ -40,6 +42,54 @@ export struct SettingsPanel {
 
   private ctx(): common.UIAbilityContext {
     return getContext(this) as common.UIAbilityContext;
+  }
+
+  aboutToAppear(): void {
+    this.refreshPermission();
+  }
+
+  private refreshPermission(): void {
+    notificationManager.isNotificationEnabled().then((enabled: boolean) => {
+      this.permission = enabled;
+    }).catch(() => {});
+  }
+
+  private async enableNotifications(): Promise<void> {
+    try {
+      await notificationManager.requestEnableNotification(this.ctx());
+    } catch {
+      // The user may dismiss the system prompt.
+    }
+    this.refreshPermission();
+  }
+
+  private setAlerts(enabled: boolean): void {
+    this.alerts = enabled;
+    savePreference(this.ctx(), 'alerts', enabled ? 'true' : 'false');
+  }
+
+  private async toggleAlerts(enabled: boolean): Promise<void> {
+    if (!enabled) {
+      this.setAlerts(false);
+      return;
+    }
+    this.setAlerts(true);
+    try {
+      if (!await notificationManager.isNotificationEnabled()) {
+        await notificationManager.requestEnableNotification(this.ctx());
+      }
+      this.permission = await notificationManager.isNotificationEnabled();
+    } catch {
+      this.permission = false;
+    }
+    if (!this.permission) {
+      this.setAlerts(false);
+    }
+  }
+
+  private setOnlyNeeded(enabled: boolean): void {
+    this.notifyOnlyNeeded = enabled;
+    savePreference(this.ctx(), 'notifyOnlyNeeded', enabled ? 'true' : 'false');
   }
 
   private setTheme(value: string): void {
@@ -61,23 +111,6 @@ export struct SettingsPanel {
   private setLang(value: string): void {
     AppStorage.setOrCreate('lang', value);
     savePreference(this.ctx(), 'lang', value);
-  }
-
-  aboutToAppear(): void {
-    notificationManager.isNotificationEnabled().then((enabled: boolean) => {
-      this.notifications = enabled;
-    }).catch(() => {});
-  }
-
-  private async enableNotifications(): Promise<void> {
-    try {
-      await notificationManager.requestEnableNotification(this.ctx());
-    } catch {
-      // The user may dismiss the system prompt.
-    }
-    notificationManager.isNotificationEnabled().then((enabled: boolean) => {
-      this.notifications = enabled;
-    }).catch(() => {});
   }
 
   build() {
@@ -115,15 +148,33 @@ export struct SettingsPanel {
             Text(this.tr('会话完成、失败或需要处理时推送提醒', 'Alert when a thread finishes, fails or needs input'))
               .fontSize(12).fontColor(muted)
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          if (!this.notifications) {
-            Button(this.tr('开启', 'Enable')).height(34).fontSize(13).fontColor(accent).backgroundColor(surface)
-              .onClick(() => { this.enableNotifications(); })
-          } else {
-            Text(this.tr('已开启', 'On')).fontSize(12).fontWeight(FontWeight.Medium).fontColor(accent)
-              .padding({ left: 10, right: 10, top: 5, bottom: 5 }).borderRadius(12).backgroundColor(accentSoft)
-          }
+          Toggle({ type: ToggleType.Switch, isOn: this.alerts }).selectedColor(accent)
+            .onChange((on: boolean) => { this.toggleAlerts(on); })
         }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 }).borderRadius(18).backgroundColor(surfaceAlt)
         .alignItems(VerticalAlign.Center)
+        Row({ space: 10 }) {
+          Column({ space: 2 }) {
+            Text(this.tr('仅在需要时通知', 'Only when a thread needs you')).fontSize(16).fontColor(ink)
+            Text(this.tr('审批、问题和失败时提醒，完成时保持安静', 'Approvals, questions and failures. Finished turns stay quiet.'))
+              .fontSize(12).fontColor(muted)
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.notifyOnlyNeeded }).selectedColor(accent)
+            .onChange((on: boolean) => { this.setOnlyNeeded(on); })
+        }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 }).borderRadius(18).backgroundColor(surfaceAlt)
+        .alignItems(VerticalAlign.Center)
+        if (this.alerts && !this.permission) {
+          Row({ space: 10 }) {
+            Column({ space: 2 }) {
+              Text(this.tr('系统通知权限未开启', 'System notification permission is off')).fontSize(14).fontColor(ink)
+              Text(this.tr('请在系统设置中允许 T3 Code 发送通知，否则无法收到提醒。',
+                'Allow notifications for T3 Code in system settings to receive alerts.'))
+                .fontSize(12).fontColor(muted)
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+            Button(this.tr('去开启', 'Enable')).height(34).fontSize(13).fontColor(accent).backgroundColor(surface)
+              .onClick(() => { this.enableNotifications(); })
+          }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 }).borderRadius(18).backgroundColor(surfaceAlt)
+          .alignItems(VerticalAlign.Center)
+        }
         Row({ space: 10 }) {
           Column({ space: 2 }) {
             Text(this.tr('语音输入', 'Voice input')).fontSize(16).fontColor(ink)

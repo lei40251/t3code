@@ -117,23 +117,28 @@ export async function feedAction(stream, ref, detail, action) {
   await stream.call('pullRequests.runAction', payload);
 }
 
-function scheduleText(s) {
+function scheduleText(s, english) {
   if (!s) return '';
-  if (s.type === 'interval') return 'every ' + Math.round((s.everyMs || 0) / 60000) + ' min';
-  if (s.type === 'fixed_time') return 'daily ' + s.timeOfDay + (s.weekdays ? ' (' + s.weekdays.join(',') + ')' : '');
-  if (s.type === 'once') return 'once ' + s.runAt;
+  if (s.type === 'interval') return (english ? 'Every ' : '每 ') + Math.round(s.everyMs / 60000) + (english ? ' min' : ' 分钟');
+  if (s.type === 'fixed_time') {
+    const days = english ? ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'] : ['周日','周一','周二','周三','周四','周五','周六'];
+    return (s.weekdays?.length ? s.weekdays.map(i => days[i]).join(' ') : english ? 'Daily' : '每天') + ' ' + s.timeOfDay;
+  }
+  if (s.type === 'once') return (english ? 'Once ' : '单次 ') + new Date(s.runAt).toLocaleString();
   if (s.type === 'webhook') return 'webhook';
   return s.type || '';
 }
 
-export async function loadScheduled(stream) {
+export async function loadScheduled(stream, english) {
   const result = await stream.one('scheduledTasks.subscribe', {});
-  return (result.tasks || []).map(task => ({
+  return { timeZone: result.timeZone || '', tasks: (result.tasks || []).map(task => ({
     id: task.id, title: task.title, prompt: task.prompt, enabled: !!task.enabled,
-    scheduleText: scheduleText(task.schedule), nextRunAt: task.nextRunAt || '',
-    lastRunAt: task.lastRunAt || '', lastRunStatus: task.lastRunStatus || 'never',
+    scheduleText: scheduleText(task.schedule, english), nextRunAt: task.nextRunAt || '',
+    lastRunAt: task.lastRunAt || '', lastRunStatus: task.lastRunQueued ? 'queued' :
+      task.lastRunInProgress ? 'running' : task.lastRunStatus || 'never',
+    lastRunError: task.lastRunError || '', model: task.modelSelection?.model || '',
     projectId: task.projectId, threadId: task.threadId || ''
-  }));
+  })) };
 }
 
 export async function scheduledAction(stream, action, id, enabled) {
@@ -142,16 +147,43 @@ export async function scheduledAction(stream, action, id, enabled) {
   else if (action === 'delete') await stream.call('scheduledTasks.delete', { id });
 }
 
-export async function createScheduled(stream, projectId, title, prompt, minutes, model) {
+export async function createScheduled(stream, projectId, title, prompt, schedule, model, threadMode, runtimeMode) {
   if (!projectId) throw new Error('请选择项目');
   if (!model) throw new Error('请先在电脑端为项目设置默认模型。');
-  const ms = Math.max(1, Number(minutes) || 0) * 60000;
   await stream.call('scheduledTasks.upsert', {
     title: title.trim(), prompt: prompt.trim(), enabled: true,
-    schedule: { type: 'interval', everyMs: ms }, projectId,
+    schedule, projectId, threadMode,
     workspaceStrategy: { type: 'root' }, modelSelection: model,
-    runtimeMode: 'auto', interactionMode: 'default'
+    runtimeMode, interactionMode: 'default'
   });
+}
+
+function questionView(question) {
+  const request = question.request;
+  const text = value => typeof value === 'string' ? value.trim() : '';
+  const choices = Array.isArray(request?.choices) ? request.choices : [];
+  const details = Array.isArray(request?.choiceDetails) ? request.choiceDetails : [];
+  return {
+    name: question.name, title: text(request?.title) || question.name, body: text(request?.data?.body),
+    choices: choices.filter(value => typeof value === 'string' && value.trim()).map(value => {
+      const detail = details.find(entry => entry?.value === value);
+      return { value, description: text(detail?.description), requireReason: detail?.requireReason === true };
+    })
+  };
+}
+
+export async function workflowDetail(stream, runId) {
+  const detail = await stream.call('workflows.get', { runId });
+  if (detail.run?.runId !== runId) throw Error('工作流已变更，请刷新。');
+  const result = detail.run.result;
+  return {
+    steps: detail.steps.map(step => ({ name: step.name, status: step.status, detail: step.detail || step.said || '' })),
+    result: typeof result === 'string' ? result : result == null ? '' : JSON.stringify(result, null, 2)
+  };
+}
+
+export async function answerWorkflow(stream, runId, name, choice, reason) {
+  await stream.call('workflows.answer', { runId, name, choice, reason: reason.trim() || undefined });
 }
 
 export async function loadWorkflows(stream) {
@@ -160,11 +192,11 @@ export async function loadWorkflows(stream) {
     const progress = run.progress;
     const step = progress && progress.step ? progress.step.name + ' · ' + progress.step.status : '';
     return {
-      runId: run.runId, workflow: run.workflow, title: run.title, status: run.status,
+      runId: run.runId, workflow: run.workflow, title: run.title, status: run.status, retired: !!run.retired,
       detail: [run.detail || '', progress ? progress.done + ' done' + (progress.failed ? ' / ' + progress.failed + ' failed' : '') : '', step]
         .filter(Boolean).join('  ·  '),
       startedAt: run.startedAt || '', endedAt: run.endedAt || '',
-      questions: (result.questions || []).filter(q => q.runId === run.runId).map(q => q.name)
+      questions: (result.questions || []).filter(q => q.runId === run.runId).map(questionView)
     };
   });
 }
@@ -776,7 +808,7 @@ const action = (label, run, ...fields) => ({ label, run, fields });
 const slug = model => typeof model === 'string' ? model : model.slug;
 const samePath = (a, b) => a.replace(/\\/g, '/').replace(/\/$/, '') === b.replace(/\\/g, '/').replace(/\/$/, '');
 
-export async function loadTools(stream, client, tab, cwd, root, english) {
+export async function loadTools(stream, client, tab, cwd, root, english, mcpProject = '') {
   const t = (zh, en) => english ? en : zh;
   const call = (tag, payload = {}) => stream.call(tag, payload);
   const can = scope => client.hasScope(scope);
@@ -897,34 +929,55 @@ export async function loadTools(stream, client, tab, cwd, root, english) {
 
   const config = await call('server.getConfig');
   if (tab === 3) {
-    const gateway = await call('mcpGateway.servers');
-    const servers = config.settings.mcpServers || {};
+    const scope = mcpProject ? { projectId: mcpProject } : {};
+    const gateway = await call('mcpGateway.servers', scope);
+    if (mcpProject && gateway.projectId !== mcpProject) {
+      throw Error(t('这台电脑不支持按项目查看工具。', 'Project tools are unavailable on this computer.'));
+    }
+    const serverSettings = settings => mcpProject ?
+      settings.projectSettingsOverrides?.[mcpProject]?.mcpServers || {} : settings.mcpServers || {};
+    const servers = serverSettings(config.settings);
+    const editable = settings && manage && (!mcpProject || config.environment?.capabilities?.projectMcpServerEdits === true);
+    if (!gateway.enabled) out.push(row(t('MCP 网关未启用', 'MCP gateway is off')));
+    const states = {
+      'signed-in': t('已登录', 'Signed in'), 'signed-out': t('未登录', 'Signed out'),
+      'no-sign-in': t('无需登录', 'No sign-in'), unreachable: t('无法连接', 'Unreachable'),
+      'turned-off': t('已禁用', 'Disabled'), 'labs-off': t('网关未启用', 'Gateway off'),
+      'runs-locally': t('本地运行', 'Runs locally'), 'insecure-address': t('地址不安全', 'Insecure address')
+    };
     const save = async (name, value) => {
-      const latest = (await call('server.getConfig')).settings.mcpServers?.[name];
+      const latest = serverSettings((await call('server.getConfig')).settings)[name];
       if (JSON.stringify(latest) !== JSON.stringify(servers[name])) {
         throw Error(t('设置已变化，请刷新后重试。', 'Settings changed. Refresh first.'));
       }
-      await call('server.updateSettings', { patch: { mcpServers: { [name]: value } } });
+      const patch = !mcpProject ? { mcpServers: { [name]: value } } : value === null ?
+        { removeProjectMcpServer: { projectId: mcpProject, name } } :
+        { setProjectMcpServer: { projectId: mcpProject, name, server: value } };
+      await call('server.updateSettings', { patch });
     };
-    if (!settings || !manage) out.push(locked);
-    else out.push(row('MCP · HTTPS', '', [action(t('添加服务', 'Add server'), async (name, url) => {
+    if (!mcpProject && (!settings || !manage)) out.push(locked);
+    else if (!mcpProject) out.push({ kind: 'addMcp', ...row('MCP · HTTPS', '', [action(t('添加服务', 'Add server'), async (name, url) => {
       if (!/^[\w.-]+$/.test(name) || name in servers || !/^https:\/\/[^/@?#\s]+(\/[^?#\s]*)?$/.test(url)) invalid();
       await save(name, { enabled: true, transport: { type: 'http', url, headers: [] } });
-    }, t('服务名', 'Name'), 'https://…')]));
-    for (const name of new Set([...Object.keys(servers), ...gateway.servers.map(x => x.name)])) {
-      const entry = servers[name];
+    }, t('服务名', 'Name'), 'https://…')]) });
+    const names = new Set([...Object.keys(servers).filter(name => servers[name]?.transport), ...gateway.servers.map(x => x.name)]);
+    if (!names.size) out.push({ kind: 'emptyMcp', ...row(t('暂无 MCP 服务', 'No MCP servers')) });
+    for (const name of names) {
+      const entry = Object.hasOwn(servers, name) && servers[name]?.transport ? servers[name] : undefined;
       const live = gateway.servers.find(x => x.name === name);
-      out.push(row(name, live?.summary || (entry?.enabled ? t('已启用', 'Enabled') : t('未启用', 'Disabled')), [
-        settings && manage && entry && action(entry.enabled ? t('禁用', 'Disable') : t('启用', 'Enable'),
+      const state = live?.unreachableReason === 'untrusted-certificate' ? t('证书不受信任', 'Untrusted certificate') :
+        states[live?.unavailable || live?.signIn] || (entry?.enabled ? t('已启用', 'Enabled') : t('未启用', 'Disabled'));
+      out.push(row(name, [state, live?.summary].filter(Boolean).join(' · '), [
+        editable && entry && action(entry.enabled ? t('禁用', 'Disable') : t('启用', 'Enable'),
           () => save(name, { ...entry, enabled: !entry.enabled })),
-        manage && live && action(t('登录', 'Sign in'), async () => {
-          const res = await call('mcpGateway.signIn.start', { server: name });
+        manage && gateway.enabled && !live?.unavailable && live?.signIn === 'signed-out' && action(t('登录', 'Sign in'), async () => {
+          const res = await call('mcpGateway.signIn.start', { ...scope, server: name });
           return row(name, res.authorizationUrl, [action(t('完成登录', 'Complete'), async callbackUrl => {
-            await call('mcpGateway.signIn.complete', { server: name, callbackUrl });
+            await call('mcpGateway.signIn.complete', { ...scope, server: name, callbackUrl });
           }, callback)]);
         }),
-        manage && live && command(t('退出', 'Sign out'), 'mcpGateway.signOut', { server: name }),
-        settings && manage && entry && action(t('删除', 'Delete'), () => save(name, null))
+        manage && live?.signIn === 'signed-in' && command(t('退出', 'Sign out'), 'mcpGateway.signOut', { ...scope, server: name }),
+        editable && entry && action(t('删除', 'Delete'), () => save(name, null))
       ]));
     }
     return out;

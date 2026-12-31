@@ -6,9 +6,13 @@ export interface Appearance {
   nav: string;
   list: string;
   lang: string;
+  alerts: boolean;
+  notifyOnlyNeeded: boolean;
 }
 
-const defaults: Appearance = { theme: 'system', nav: 'oneui', list: 'standard', lang: 'zh' };
+const defaults: Appearance = {
+  theme: 'system', nav: 'oneui', list: 'standard', lang: 'zh', alerts: false, notifyOnlyNeeded: false
+};
 
 function store(ctx: common.UIAbilityContext): preferences.Preferences {
   return preferences.getPreferencesSync(ctx, { name: 'appearance' });
@@ -28,11 +32,14 @@ export function initAppearance(ctx: common.UIAbilityContext): void {
   let saved = defaults;
   try {
     const p = store(ctx);
+    AppStorage.setOrCreate('workingExpanded', p.getSync('workingExpanded', 'false') === 'true');
     saved = {
       theme: String(p.getSync('theme', defaults.theme)),
       nav: String(p.getSync('nav', defaults.nav)),
       list: String(p.getSync('list', defaults.list)),
-      lang: String(p.getSync('lang', defaults.lang))
+      lang: String(p.getSync('lang', defaults.lang)),
+      alerts: String(p.getSync('alerts', 'false')) === 'true',
+      notifyOnlyNeeded: String(p.getSync('notifyOnlyNeeded', 'false')) === 'true'
     };
   } catch {
     // First launch uses defaults.
@@ -41,6 +48,8 @@ export function initAppearance(ctx: common.UIAbilityContext): void {
   AppStorage.setOrCreate('navStyle', saved.nav);
   AppStorage.setOrCreate('listStyle', saved.list);
   AppStorage.setOrCreate('lang', saved.lang);
+  AppStorage.setOrCreate('alerts', saved.alerts);
+  AppStorage.setOrCreate('notifyOnlyNeeded', saved.notifyOnlyNeeded);
   applyTheme(ctx, saved.theme);
 }
 

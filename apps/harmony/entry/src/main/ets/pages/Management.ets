@@ -15,6 +15,7 @@ export struct Management {
   @Require access: boolean;
   @Require done: (action: string) => void;
   project?: Project;
+  reminder: boolean = false;
   defaultModel?: Model;
   @State private title: string = '';
   @State private path: string = '';
@@ -27,6 +28,7 @@ export struct Management {
   @State private share?: Share = undefined;
 
   aboutToAppear(): void {
+    if (this.reminder) this.page = '提醒';
     this.title = this.project?.title ?? this.threads[0]?.title ?? '';
   }
 
@@ -45,6 +47,8 @@ export struct Management {
     try {
       const count = tag === dispatch ? this.threads.length : 1;
       for (let i = 0; i < count; i++) {
+        if ((input.type === 'thread.pin' && this.threads[i].pinnedAt) ||
+          (input.type === 'thread.unpin' && !this.threads[i].pinnedAt)) continue;
         if (tag === dispatch || tag === 'projects.mutate') {
           input.commandId = util.generateRandomUUID();
         }
@@ -263,6 +267,13 @@ export struct Management {
       if (!this.archived) {
         if (this.threads.length === 1) {
           this.single(this.threads[0])
+        } else {
+          Row({ space: 8 }) {
+            Button('全部置顶').layoutWeight(1).height(40).fontSize(14).borderRadius(14).fontColor(blue).backgroundColor(surface)
+              .enabled(!this.busy && this.threads.some((item: Thread) => !item.pinnedAt)).onClick(() => this.action('pin'))
+            Button('取消置顶').layoutWeight(1).height(40).fontSize(14).borderRadius(14).fontColor(blue).backgroundColor(surface)
+              .enabled(!this.busy && this.threads.some((item: Thread) => !!item.pinnedAt)).onClick(() => this.action('unpin'))
+          }.width('100%')
         }
         Row({ space: 8 }) {
           Button('标为已读').layoutWeight(1).height(40).fontSize(14).borderRadius(14).fontColor(blue).backgroundColor(surface)

@@ -37,6 +37,7 @@ interface Projection {
 }
 
 interface ThreadInfo {
+  runtimeMode?: string;
   interactionMode?: string;
   worktreePath?: string | null;
   modelSelection?: Model;
@@ -69,7 +70,31 @@ interface Asset {
   disposition: string;
 }
 
+export interface FavoriteChange {
+  provider: string;
+  model: string;
+  favorite: boolean;
+}
+
+interface HiddenChange {
+  provider: string;
+  model: string;
+  hidden: boolean;
+}
+
+interface ModelOrder {
+  provider: string;
+  modelOrder: string[];
+}
+
+export interface ModelPatch {
+  setModelFavorites?: FavoriteChange[];
+  setModelsHidden?: HiddenChange[];
+  setProviderModelOrder?: ModelOrder;
+}
+
 interface RpcInput extends WorkspaceInput {
+  patch?: ModelPatch;
   itemId?: string;
   resource?: Asset;
   threadId?: string;
@@ -109,6 +134,7 @@ interface PlanRef {
 }
 
 export interface Action {
+  runtimeMode?: string;
   type: string;
   runId?: string;
   targetRunId?: string;
@@ -121,7 +147,7 @@ export interface Action {
   answers?: Record<string, string | string[]>;
 }
 
-interface Command extends Action {
+export interface Command extends Action {
   type: string;
   commandId: string;
   threadId: string;
@@ -151,6 +177,7 @@ interface Command extends Action {
 }
 
 export interface Conversation {
+  catalogProjectId?: string;
   root: string;
   worktreePath?: string | null;
   id: string;
@@ -165,6 +192,7 @@ export interface ChatState {
   model: Model;
   work: Work;
   plan: boolean;
+  runtimeMode: string;
   queue: QueueEntry[];
   activeRun: string;
   status: string;
@@ -187,6 +215,7 @@ export class ThreadStream {
   private model: Model = { instanceId: '', model: '' };
   private activity = new Activity();
   private plan = false;
+  private runtimeMode = '';
   private rpcId: number = 0;
   private terminalRequest: string = '';
   private onTerminal?: (event: TerminalEvent) => void;
@@ -216,7 +245,7 @@ export class ThreadStream {
         }
         if (this.chat.projectId && this.chat.model) {
           this.command({
-            type: 'thread.create', commandId: util.generateRandomUUID(), threadId: this.chat.id,
+            type: 'thread.create', commandId: 'create-' + this.chat.id, threadId: this.chat.id,
             createdBy: 'user', creationSource: 'mobile', projectId: this.chat.projectId,
             title: this.chat.title, modelSelection: this.chat.model, runtimeMode: 'approval-required',
             interactionMode: 'default', branch: null, worktreePath: null
@@ -240,7 +269,7 @@ export class ThreadStream {
         }
         if (this.chat.projectId && this.chat.model) {
           this.command({
-            type: 'thread.create', commandId: util.generateRandomUUID(), threadId: this.chat.id,
+            type: 'thread.create', commandId: 'create-' + this.chat.id, threadId: this.chat.id,
             createdBy: 'user', creationSource: 'mobile', projectId: this.chat.projectId,
             title: this.chat.title, modelSelection: this.chat.model, runtimeMode: 'approval-required',
             interactionMode: 'default', branch: null, worktreePath: null
@@ -309,6 +338,7 @@ export class ThreadStream {
         clearTimeout(this.timeout);
         this.chat.worktreePath = update.projection.thread.worktreePath;
         this.model = update.projection.thread.modelSelection ?? this.model;
+        this.runtimeMode = update.projection.thread.runtimeMode ?? '';
         this.plan = update.projection.thread.interactionMode === 'plan';
         this.activity = new Activity();
         update.projection.runtimeRequests.forEach((r: RuntimeRequest) => this.activity.request(r));
@@ -326,6 +356,9 @@ export class ThreadStream {
       } else if (update.event?.type === 'runtime-request.updated') {
         const request = update.event.payload as RuntimeRequest;
         this.activity.request(request);
+        changed = true;
+      } else if (update.event?.type === 'thread.runtime-mode-updated') {
+        this.runtimeMode = (update.event.payload as ThreadInfo).runtimeMode ?? this.runtimeMode;
         changed = true;
       } else if (update.event?.type === 'thread.interaction-mode-updated') {
         this.plan = (update.event.payload as ThreadInfo).interactionMode === 'plan';
@@ -376,8 +409,12 @@ export class ThreadStream {
           return;
         }
         this.onCommandResult(payload.type, true);
-      }).catch(() => {
+      }).catch((err: Error) => {
         if (!this.closed) {
+          if (!shared.isReady() || !/^(服务器拒绝|Server refused)/.test(err.message)) {
+            this.fail('操作结果未知，请重连核实后再操作。');
+            return;
+          }
           this.onCommandResult(payload.type, false);
         }
       });
@@ -504,13 +541,27 @@ export class ThreadStream {
     await this.rpc('terminal.close', { threadId: this.chat.id, terminalId });
   }
 
-  async catalog(): Promise<Provider[]> {
-    if (!this.catalogTask) {
+  async updateModels(patch: ModelPatch): Promise<void> {
+    const order = patch.setProviderModelOrder;
+    if (order) {
+      const previous = this.client?.catalogConfig?.settings?.providerModelPreferences?.[order.provider]?.modelOrder ?? [];
+      const present = new Set(order.modelOrder);
+      order.modelOrder = order.modelOrder.concat(previous.filter((slug: string) => !present.has(slug)));
+    }
+    await this.rpc('server.updateSettings', { patch });
+    if (this.client) this.client.catalogConfig = undefined;
+    this.catalogTask = undefined;
+  }
+
+  async catalog(refresh: boolean = false): Promise<Provider[]> {
+    if (!this.catalogTask || refresh) {
       const client = this.client;
+      const cwd = this.cwd();
+      const projectId = this.chat.catalogProjectId ?? this.chat.projectId;
       this.catalogTask = this.rpc('server.getConfig', {}).then((value) => {
-        const providers = usableProviders(value as ConfigSnapshot);
-        if (client) {
-          client.catalogCache = providers;
+        const providers = usableProviders(value as ConfigSnapshot, cwd, projectId);
+        if (client && !this.closed) {
+          client.catalogConfig = value as ConfigSnapshot;
           client.catalogAt = Date.now();
         }
         return providers;
@@ -545,7 +596,7 @@ export class ThreadStream {
   act(a: Action): void {
     this.command({ type: a.type, threadId: this.chat.id, commandId: util.generateRandomUUID(),
       runId: a.runId, targetRunId: a.targetRunId, queuedRunId: a.queuedRunId, subagentId: a.subagentId,
-      beforeRunId: a.beforeRunId, interactionMode: a.interactionMode, text: a.text,
+      beforeRunId: a.beforeRunId, runtimeMode: a.runtimeMode, interactionMode: a.interactionMode, text: a.text,
       requestId: a.requestId, answers: a.answers, createdBy: 'user', creationSource: 'mobile' });
   }
 
@@ -556,8 +607,20 @@ export class ThreadStream {
       createdBy: 'user', creationSource: 'mobile' });
   }
 
-  async send(text: string, photos: Upload[], mode: string, target: string, planId: string,
-    fresh: boolean, onProgress?: (ratio: number) => void): Promise<void> {
+  hasMessage(id: string): boolean {
+    return this.messages.has(id);
+  }
+
+  dispatchMessage(payload: Command): void {
+    if (this.closed || this.pending || payload.type !== 'message.dispatch' ||
+      payload.threadId !== this.chat.id || !payload.commandId || !payload.messageId) {
+      throw new Error('会话尚未就绪');
+    }
+    this.command(payload);
+  }
+
+  async prepareMessage(text: string, photos: Upload[], mode: string, target: string, planId: string,
+    fresh: boolean, onProgress?: (ratio: number) => void): Promise<Command> {
     const messageId = util.generateRandomUUID();
     let attachments: Attachment[] = [];
     if (photos.length) {
@@ -587,16 +650,13 @@ export class ThreadStream {
         throw new Error(reason || '图片上传失败');
       }
     }
-    if (this.closed) {
-      throw new Error('会话已断开');
-    }
-    this.command({
+    return {
       type: 'message.dispatch', commandId: util.generateRandomUUID(), threadId: this.chat.id,
       messageId, text, attachments, createdBy: 'user',
       creationSource: 'mobile', dispatchMode: { type: mode, targetRunId: mode === 'steer_active' ? target : undefined },
       explicitQueue: mode === 'queue_after_active' ? true : undefined, freshContext: fresh || undefined,
       sourcePlanRef: planId ? { threadId: this.chat.id, planId } : undefined
-    });
+    };
   }
 
   private async uploadPhoto(photo: PreparedPhoto, onProgress: (ratio: number) => void): Promise<Attachment> {
@@ -735,7 +795,7 @@ export class ThreadStream {
     const messages = Array.from(this.messages.values()).filter((m: Message) =>
       !queued.some((r: Run) => r.userMessageId === m.id));
     this.listener.changed({ messages, activeRun, status, model: this.model, work: this.activity.snapshot(),
-      plan: this.plan, queue });
+      plan: this.plan, runtimeMode: this.runtimeMode, queue });
   }
 
   private fail(reason: string): void {
